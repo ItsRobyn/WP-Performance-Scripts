@@ -135,7 +135,7 @@ $_hdr_center = function(string $s, int $w = 58): string {
 $GLOBALS['out'][] = $pri . '  ┌──────────────────────────────────────────────────────────┐' . $rst;
 $GLOBALS['out'][] = $pri . '  │' . $wht . $_hdr_center('WP Performance Diagnostics') . $pri . '│' . $rst;
 $GLOBALS['out'][] = $pri . '  │' . $wht . $_hdr_center('wp-perf-diag.php')           . $pri . '│' . $rst;
-$GLOBALS['out'][] = $pri . '  │' . $wht . $_hdr_center('By Robyn × Claude AI')       . $pri . '│' . $rst;
+$GLOBALS['out'][] = $pri . '  │' . $wht . $_hdr_center('By Robyn')                   . $pri . '│' . $rst;
 $GLOBALS['out'][] = $pri . '  └──────────────────────────────────────────────────────────┘' . $rst;
 $GLOBALS['out'][] = '';
 $bld = $is_cli ? "\033[1m" : '';
