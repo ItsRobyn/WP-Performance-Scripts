@@ -244,7 +244,7 @@ echo -e "  │${SEC}                  wp-profile-diag.sh                      ${
 echo -e "  │${SEC}                       By Robyn                           ${PRI}│"
 echo -e "  └──────────────────────────────────────────────────────────┘${RST}"
 echo ""
-printf "  ${BLD}%-20s${RST} %s\n" "Version" "1.0.1"
+printf "  ${BLD}%-20s${RST} %s\n" "Version" "1.0.2"
 printf "  ${BLD}%-20s${RST} %s\n" "Generated" "$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 printf "  ${BLD}%-20s${RST} %s\n" "Site" "$SITE_URL"
 
@@ -343,10 +343,25 @@ if wp --no-color package list 2>/dev/null | grep -q 'wp-cli/profile-command'; th
 else
     step "Installing wp-cli/profile-command..."
     note "This may take a minute..."
-    if ! wp package install wp-cli/profile-command 2>&1; then
+
+    # profile-command dev-main requires WP-CLI ^2.13. On older WP-CLI versions
+    # Composer will refuse to install it, so we fall back to the @stable tagged
+    # release which has a looser version constraint.
+    _WP_VER_NUM=$(echo "$WP_VER" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+    _WP_MINOR=$(echo "${_WP_VER_NUM:-0.0.0}" | awk -F. '{print $1 * 1000 + $2}')
+    if [[ "$_WP_MINOR" -lt 2013 ]]; then
+        warn "WP-CLI ${_WP_VER_NUM} is older than 2.13 — profile-command dev-main requires ^2.13"
+        note "Falling back to @stable release..."
+        _INSTALL_TARGET="wp-cli/profile-command:@stable"
+    else
+        _INSTALL_TARGET="wp-cli/profile-command"
+    fi
+
+    if ! wp package install "$_INSTALL_TARGET" 2>&1; then
         bad "Failed to install wp-cli/profile-command"
-        note "Try manually: wp package install wp-cli/profile-command"
+        note "Try manually: wp package install wp-cli/profile-command:@stable"
         note "Or check: wp package list"
+        note "If the error mentions WP-CLI version constraints, the host's WP-CLI may need updating"
         exit 1
     fi
     good "wp-cli/profile-command installed successfully"
