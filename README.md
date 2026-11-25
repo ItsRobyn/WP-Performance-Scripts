@@ -31,24 +31,44 @@ Upload to WordPress root, visit with secret param, delete immediately after:
 ```
 https://example.com/wp-perf-diag.php?secret=pressable-diag
 ```
-Change the default secret by setting the env var `WP_DIAG_SECRET`.
+Change the default secret by setting the env var `WP_DIAG_SECRET`. In web mode the report is **not** saved to disk (the web root is public) — copy it from the browser.
+
+### Options
+
+Add plain words after the filename under WP-CLI (WP-CLI rejects unknown `--flags` for `eval-file`), or `&quick=1` etc. in web mode:
+
+| Option | Effect |
+|---|---|
+| `quick` | Skips slow checks: large table scans, wordpress.org plugin lookups, extra page-type URLs, disk scans |
+| `full` | Runs full-table scans even on tables over ~1,000,000 rows (skipped by default on very large sites) |
+| `json` | Outputs machine-readable JSON instead of the text report (saved as `.json`) — useful for before/after comparisons |
+
+```bash
+wp eval-file wp-perf-diag.php quick
+wp eval-file wp-perf-diag.php json
+```
 
 ### What it checks
 
 | Section | Details |
 |---|---|
-| **Environment** | PHP version, OPcache status/hit rate, WP/PHP memory limits, debug flags, active theme |
-| **Database** | MySQL version, table sizes, autoloaded options size (with breakdown if large), transient counts, expired transients, post revisions, trash, spam |
-| **Object Cache** | External cache detection (Redis/Memcached/Batcache), cache type, WP_CACHE constant, live set/get round-trip test |
-| **Plugins** | Count, all active plugins with versions, flags known heavy/cache/debug plugins |
-| **WP Queries & Hooks** | Query count and total DB time (if SAVEQUERIES on), slowest 5 queries, registered hooks and total callback count |
-| **WP-Cron** | DISABLE_WP_CRON status, scheduled event count, overdue timestamps |
-| **Assets** | Registered/enqueued script and style counts |
-| **HTTP Self-Check** | Makes two HTTP requests to the homepage — reports TTFB, all cache headers (Batcache, Cloudflare, x-cache, age, etc.), and cache speedup between cold/warm |
+| **Environment** | PHP/WP versions, memory limits, debug flags, active theme. Web mode only: PHP OPcache memory, wasted memory, hit rate, restarts, interned strings, key `opcache.*` settings |
+| **Database** | Table sizes, autoloaded options (WP 6.6+ aware) with breakdown by plugin, transients (incl. site transients), revisions, spam, fragmentation, indexes, orphaned meta, largest postmeta keys by plugin, MyISAM tables, mixed character sets, tables from inactive/removed plugins, large log tables |
+| **Object Cache** | Cache backend, Batcache config, round-trip test, `alloptions` size vs the Memcached 1 MB item limit, hit rate, Memcached server stats (hit rate, memory, evictions) |
+| **Plugins** | Counts, updates, disallowed/notable plugins, all active plugins, must-use plugins, drop-ins, plugins closed on wordpress.org or not updated in 2+ years |
+| **WP Queries & Hooks** | Query count/time (if SAVEQUERIES on), slowest queries, hook callbacks by source |
+| **PHP Code Footprint** | PHP files loaded at boot (per plugin), peak boot memory vs limit, boot time, PHP files on disk vs `opcache.max_accelerated_files` |
+| **WP-Cron** | Overdue events and how late, `cron` option size, duplicated recurring events, orphaned hooks with no callback, per-hook breakdown |
+| **Action Scheduler** | Actions by status, past-due backlog, table size, retention clean-up, top pending/failed hooks |
+| **Assets** | Registered scripts/styles (enqueued counts in web mode only — see homepage HTML) |
+| **HTTP Self-Check** | Homepage TTFB and cache headers, homepage HTML analysis (scripts, render-blocking, inline JS/CSS, images, third-party domains), median uncached/warm response times for post, page, archive, shop/product and REST API |
+| **Cookies** | Cookies set for anonymous visitors (cache-breaking), plus browser cookies in web mode (names only, values hidden) |
 | **wp-config constants** | Audits key performance/debug constants with expected values |
-| **Filesystem** | Writability, disk free space, upload folder structure |
+| **Filesystem** | Sizes, writability, media library, large images, image sizes, WebP/AVIF support, image library, big-image threshold, error logs |
+| **WooCommerce** | Version, HPOS, products, orders, sessions, gateways, WC cron |
 | **Outbound HTTP** | Tests connectivity to api.wordpress.org, loopback health |
-| **Summary** | Consolidated issues and recommendations |
+| **User OPcache Assessment** | Flags when User OPcache is worth considering (Premium sites only) based on code footprint, plugin count, builder/WooCommerce, uncached TTFB and hook count. Does **not** check whether it's already enabled — verify before recommending |
+| **Summary** | Positives, issues ranked by impact (HIGH/MEDIUM/LOW), and suggested customer-ready wording |
 
 ### Enabling detailed query logging
 
