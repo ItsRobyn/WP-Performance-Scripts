@@ -56,7 +56,7 @@ wp eval-file wp-perf-diag.php json
 | **Database** | Table sizes, autoloaded options (WP 6.6+ aware) with breakdown by plugin, transients (incl. site transients), revisions, spam, fragmentation, indexes, orphaned meta, largest postmeta keys by plugin, MyISAM tables, mixed character sets, tables from inactive/removed plugins, large log tables |
 | **Object Cache** | Cache backend, Batcache config, round-trip test, `alloptions` size vs the Memcached 1 MB item limit, hit rate, Memcached server stats (hit rate, memory, evictions) |
 | **Plugins** | Counts, updates, disallowed/notable plugins, all active plugins, must-use plugins, drop-ins, plugins closed on wordpress.org or not updated in 2+ years |
-| **WP Queries & Hooks** | Query count/time (if SAVEQUERIES on), slowest queries, hook callbacks by source |
+| **WP Queries & Hooks** | Database queries while WordPress loads (excludes the script's own queries), with a plain-English verdict. With SAVEQUERIES: boot DB time, queries by plugin, slowest queries with the plugin that ran them, repeated (N+1) queries. Hook callbacks: core vs added by plugins/theme, share by source, hooks that run on every page view (incl. "many times per page" hooks like `gettext`) with top contributors, and situational hooks (admin/REST/save) |
 | **PHP Code Footprint** | PHP files loaded at boot (per plugin), peak boot memory vs limit, boot time, PHP files on disk vs `opcache.max_accelerated_files` |
 | **WP-Cron** | Overdue events and how late, `cron` option size, duplicated recurring events, orphaned hooks with no callback, per-hook breakdown |
 | **Action Scheduler** | Actions by status, past-due backlog, table size, retention clean-up, top pending/failed hooks |

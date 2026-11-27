@@ -13,7 +13,7 @@
 
 // ── Bootstrap ────────────────────────────────────────────────
 define('WP_PERF_DIAG_START', microtime(true));
-define('WP_PERF_DIAG_VERSION', '1.1.0');
+define('WP_PERF_DIAG_VERSION', '1.1.1');
 
 // WP_CLI may not be defined yet when using `wp eval-file`; check SAPI first
 $is_cli = (php_sapi_name() === 'cli');
@@ -90,9 +90,12 @@ if (!defined('ABSPATH')) {
 //   - peak memory: memory used to boot WordPress
 //   - boot time: seconds since the request started (under WP-CLI this also
 //     includes WP-CLI's own start-up time)
+//   - query count: database queries run while WordPress loaded. Taken here so
+//     the queries this script runs later (sections 1–4 etc.) aren't counted.
 $diag_boot_included = get_included_files();
 $diag_boot_peak     = memory_get_peak_usage(true);
 $diag_boot_time     = function_exists('timer_float') ? timer_float() : null;
+$diag_boot_queries  = isset($GLOBALS['wpdb']) ? (int) $GLOBALS['wpdb']->num_queries : 0;
 
 // ── Output helpers ────────────────────────────────────────────
 // Use $GLOBALS directly — WP-CLI eval-file wraps execution in a function
@@ -233,6 +236,98 @@ function source_of_file(string $file): string {
     if (str_contains($file, '/wp-includes/')) return 'wp-core';
     if (str_contains($file, '/wp-admin/'))    return 'wp-admin';
     return 'other (platform/WP-CLI)';
+}
+
+// Is this attribution (from source_of_file) code added on top of WordPress —
+// i.e. a plugin, theme, mu-plugin or drop-in — rather than core/platform?
+function is_added_source(string $src): bool {
+    return str_starts_with($src, 'plugin: ') || str_starts_with($src, 'theme: ')
+        || $src === 'mu-plugin' || $src === 'wp-content drop-ins/other';
+}
+
+// Work out which plugin/theme triggered a database query (SAVEQUERIES only).
+// WordPress stores each query's call chain as a comma-separated string, outermost
+// first, e.g. "require('wp-blog-header.php'), ..., do_action('init'),
+// WP_Hook->do_action, Some_Plugin->init, get_option". We walk it from the
+// innermost call outwards and return the first frame that belongs to a plugin,
+// theme, mu-plugin or drop-in. Returns [source, frame shown to the reader].
+function query_source(string $caller): array {
+    $frames = array_reverse(array_map('trim', explode(',', $caller)));
+    foreach ($frames as $frame) {
+        $file = null;
+        try {
+            if (preg_match("/^(?:require|include)(?:_once)?\\('(.+)'\\)$/", $frame, $m)) {
+                // Included file. WordPress strips the wp-content / ABSPATH prefix
+                // from the path, so try both to rebuild the full path.
+                foreach ([WP_CONTENT_DIR, ABSPATH] as $base) {
+                    $try = rtrim(wp_normalize_path($base), '/') . '/' . ltrim($m[1], '/');
+                    if (file_exists($try)) { $file = $try; break; }
+                }
+            } elseif (preg_match('/^([A-Za-z0-9_\\\\]+)(?:->|::)([A-Za-z0-9_]+)$/', $frame, $m)) {
+                // Class method. class_exists(..., false) avoids triggering an
+                // autoloader — we only inspect classes that are already loaded.
+                if (class_exists($m[1], false) && method_exists($m[1], $m[2])) {
+                    $file = (new ReflectionMethod($m[1], $m[2]))->getFileName();
+                }
+            } elseif (preg_match('/^([A-Za-z0-9_\\\\]+)(?:\\(.*\\))?$/', $frame, $m) && function_exists($m[1])) {
+                // Plain function, possibly with its hook name, e.g. do_action('init')
+                $file = (new ReflectionFunction($m[1]))->getFileName();
+            }
+        } catch (Throwable $e) {
+            $file = null; // Unresolvable frame (e.g. internal function) — try the next one
+        }
+        if (!$file) continue;
+        $src = source_of_file($file);
+        if (is_added_source($src)) return [$src, $frame];
+    }
+    // Nothing outside core in the chain — WordPress itself ran it
+    return ['wp-core', $frames[0] ?? ''];
+}
+
+// Reduce a SQL query to its "shape" by replacing values with ?, so the same
+// query run for different IDs groups together. Many near-identical queries in
+// one request is the classic "N+1" pattern (one query per item in a loop).
+function query_pattern(string $sql): string {
+    $p = preg_replace("/'(?:[^'\\\\]|\\\\.)*'/", "'?'", $sql);   // 'quoted strings'
+    $p = preg_replace('/"(?:[^"\\\\]|\\\\.)*"/', '"?"', $p);      // "quoted strings"
+    $p = preg_replace('/\b\d+\b/', '?', $p);                      // numbers
+    $p = preg_replace('/\s+/', ' ', trim($p));                    // whitespace
+    // Collapse value lists, e.g. IN (?, ?, ?) → IN (…)
+    $p = preg_replace("/\\(\\s*(?:'\\?'|\\?)(?:\\s*,\\s*(?:'\\?'|\\?))*\\s*\\)/", '(…)', $p);
+    return $p;
+}
+
+// When does a hook run? Used to separate hooks that cost time on every page
+// view from ones that only run in the admin, on save, over REST, etc.
+// Best-effort, based on WordPress core's hook names.
+function hook_context(string $hook): string {
+    // Run many times per page — once per string, link, block, etc.
+    static $repeat = [
+        'gettext', 'gettext_with_context', 'ngettext', 'ngettext_with_context',
+        'the_content', 'the_title', 'the_excerpt', 'esc_html', 'attribute_escape',
+        'clean_url', 'post_link', 'page_link', 'post_type_link', 'term_link', 'the_permalink',
+        'home_url', 'site_url', 'includes_url', 'content_url', 'plugins_url',
+        'script_loader_tag', 'style_loader_tag', 'script_loader_src', 'style_loader_src',
+        'get_post_metadata', 'get_user_metadata', 'get_term_metadata',
+        'render_block', 'pre_render_block', 'render_block_data',
+        'wp_get_attachment_image_attributes', 'body_class', 'post_class',
+        'nav_menu_css_class', 'sanitize_title', 'map_meta_cap', 'user_has_cap',
+    ];
+    // Run once on (almost) every request
+    static $every = [
+        'muplugins_loaded', 'plugins_loaded', 'setup_theme', 'after_setup_theme',
+        'set_current_user', 'init', 'widgets_init', 'wp_loaded', 'parse_request',
+        'send_headers', 'wp', 'template_redirect', 'wp_enqueue_scripts', 'wp_head',
+        'wp_body_open', 'wp_footer', 'wp_print_scripts', 'wp_print_styles',
+        'wp_print_footer_scripts', 'shutdown',
+    ];
+    if (in_array($hook, $repeat, true) || preg_match('/^(n?gettext|render_block)_/', $hook)) return 'many times per page';
+    if (in_array($hook, $every, true))                       return 'once per page';
+    if (preg_match('/^(admin_|load-|manage_|add_meta_boxes|current_screen|in_admin_|network_admin_|user_admin_)/', $hook)) return 'admin only';
+    if (str_starts_with($hook, 'rest_'))                     return 'REST API';
+    if (str_starts_with($hook, 'wp_ajax_'))                  return 'AJAX';
+    if (preg_match('/^(save_post|wp_insert_post|transition_post_status|edit_|delete_|deleted_|update_|updated_|added_|wp_update_|clean_)/', $hook)) return 'when content changes';
+    return 'situational';
 }
 
 // Known option/table/meta-key prefixes → [label, plugin folder(s) or null].
@@ -1426,152 +1521,283 @@ if ($opt_quick) {
 }
 
 // ─────────────────────────────────────────────────────────────
-// 5. WP QUERY & HOOK STATS (this request)
+// 5. WP QUERY & HOOK STATS (WordPress boot)
 // ─────────────────────────────────────────────────────────────
+// Two views of how much work plugins/theme add while WordPress loads:
+//   - database queries run during boot (counted from the snapshot taken
+//     straight after wp-load, so this script's own queries are excluded)
+//   - hook callbacks: code attached to WordPress events, and who attached it
+// Neither measures time spent per callback — wp-profile-diag.sh does that.
 section('5. WP QUERY & HOOK STATS');
+note('Measured while WordPress loads (up to wp_loaded) — no page is rendered, so a real page view runs more than this.');
+note('Callback counts show how much code is attached, not how slow it is. For timings, run wp-profile-diag.sh.');
 
-// SAVEQUERIES must be on - check if we can enable it
-$savequeries_on = defined('SAVEQUERIES') && SAVEQUERIES;
-row('SAVEQUERIES', $savequeries_on ? 'Enabled' : 'Not enabled (define in wp-config.php for query logging)',
-    $savequeries_on ? 'OK' : 'INFO');
-
-if ($savequeries_on && !empty($wpdb->queries)) {
-    $total_time  = array_sum(array_column($wpdb->queries, 1));
-    $query_count = count($wpdb->queries);
-    row('Queries this request',   $query_count,    $query_count > 100 ? 'WARN' : 'OK');
-    row('Total DB time',          ms($total_time), $total_time > 0.5 ? 'WARN' : 'OK');
-    row('Avg query time',         ms($total_time / max(1, $query_count)));
-
-    // Slowest queries
-    $sorted = $wpdb->queries;
-    usort($sorted, fn($a, $b) => $b[1] <=> $a[1]);
-    heading('Slowest 5 queries:');
-    foreach (array_slice($sorted, 0, 5) as $q) {
-        item(sprintf("    %s | %s", ms($q[1]), substr($q[0], 0, 120)));
-    }
-    $GLOBALS['out'][] = '';
+// ── Database queries during boot ──────────────────────────────
+// With a persistent object cache (Memcached on Pressable) most options and
+// settings come from the cache, so WordPress should need very few database
+// queries to boot. Rough guide only: up to ~30 is normal, 30–100 suggests
+// something is bypassing the cache, 100+ is heavy for every uncached request.
+heading('Database queries while WordPress loads:');
+$boot_query_status = $diag_boot_queries > 100 ? 'BAD' : ($diag_boot_queries > 30 ? 'WARN' : 'OK');
+row('Queries during boot', $diag_boot_queries, $boot_query_status);
+if ($boot_query_status === 'OK') {
+    note('Low — settings are being served from the object cache as expected.');
+} elseif ($boot_query_status === 'WARN') {
+    note('Higher than expected. Usually a plugin reading data the object cache can\'t hold, or querying directly on every load.');
 } else {
-    row('Queries (estimate)', $wpdb->num_queries . ' (add SAVEQUERIES=true for detail)',
-        $wpdb->num_queries > 100 ? 'WARN' : 'OK');
+    note('Heavy — every uncached page view pays for these before any content is built. Find the source below (needs SAVEQUERIES).');
 }
 
-// ── Hook analysis ─────────────────────────────────────────────
+$savequeries_on = defined('SAVEQUERIES') && SAVEQUERIES;
+
+// Results used by the summary (stay empty without SAVEQUERIES)
+$boot_db_time     = null; // total DB time during boot, seconds
+$slow_boot_query  = null; // slowest query during boot: [seconds, source]
+$query_patterns   = [];   // repeated query shapes: pattern => [count, identical count, source]
+$queries_by_src   = [];   // source => [count, seconds]
+
+if (!$savequeries_on || empty($wpdb->queries)) {
+    row('SAVEQUERIES', 'Not enabled', 'INFO');
+    note("For per-query detail (slowest, repeated, which plugin), temporarily add define('SAVEQUERIES', true); to wp-config.php, re-run, then remove it.");
+} else {
+    // Only the queries WordPress ran while loading, not this script's own
+    $boot_queries = array_slice($wpdb->queries, 0, $diag_boot_queries);
+    $boot_db_time = array_sum(array_column($boot_queries, 1));
+    row('SAVEQUERIES', 'Enabled — remember to remove it after diagnosis', 'WARN');
+    row('Database time during boot', ms($boot_db_time),
+        $boot_db_time > 0.3 ? 'BAD' : ($boot_db_time > 0.1 ? 'WARN' : 'OK'));
+    if ($boot_queries) {
+        row('Average per query', ms($boot_db_time / count($boot_queries)));
+    }
+
+    // Attribute every query to the plugin/theme that triggered it, and group
+    // queries by their shape to find repeats.
+    $attributed = []; // index => [source, frame]
+    foreach ($boot_queries as $i => $q) {
+        $attributed[$i] = query_source((string) ($q[2] ?? ''));
+        $src = $attributed[$i][0];
+        $queries_by_src[$src][0] = ($queries_by_src[$src][0] ?? 0) + 1;
+        $queries_by_src[$src][1] = ($queries_by_src[$src][1] ?? 0) + (float) $q[1];
+
+        $pattern = query_pattern((string) $q[0]);
+        if (!isset($query_patterns[$pattern])) {
+            $query_patterns[$pattern] = ['count' => 0, 'exact' => [], 'source' => $src];
+        }
+        $query_patterns[$pattern]['count']++;
+        $query_patterns[$pattern]['exact'][md5((string) $q[0])] = true;
+    }
+
+    // Who runs the queries
+    if ($queries_by_src) {
+        uasort($queries_by_src, fn($a, $b) => $b[0] <=> $a[0]);
+        heading('Boot queries by source:');
+        foreach ($queries_by_src as $src => [$count, $time]) {
+            row('  ' . $src, sprintf('%d queries, %s', $count, ms($time)));
+        }
+        note('"wp-core" means WordPress itself ran the query (often loading settings or the current user).');
+    }
+
+    // Slowest individual queries, with who ran them
+    $order = array_keys($boot_queries);
+    usort($order, fn($a, $b) => $boot_queries[$b][1] <=> $boot_queries[$a][1]);
+    if ($order) {
+        $top = $order[0];
+        $slow_boot_query = [(float) $boot_queries[$top][1], $attributed[$top][0]];
+    }
+    heading('Slowest 5 queries during boot:');
+    foreach (array_slice($order, 0, 5) as $i) {
+        [$src, $frame] = $attributed[$i];
+        item(sprintf('    %-9s %s via %s', ms($boot_queries[$i][1]), $src, substr($frame, 0, 60)));
+        item('              ' . substr(preg_replace('/\s+/', ' ', trim($boot_queries[$i][0])), 0, 140));
+    }
+    note('Anything over ~50ms at boot is worth investigating — it runs on every uncached request.');
+
+    // Repeated query shapes (same query, different values) — N+1 pattern
+    $query_patterns = array_filter($query_patterns, fn($p) => $p['count'] >= 3);
+    uasort($query_patterns, fn($a, $b) => $b['count'] <=> $a['count']);
+    if ($query_patterns) {
+        heading('Repeated queries (same query run 3+ times):');
+        $shown = 0;
+        foreach ($query_patterns as $pattern => $p) {
+            if ($shown++ >= 5) break;
+            $exact = count($p['exact']);
+            $kind  = $exact === 1 ? 'identical every time' : "$exact different values";
+            item(sprintf('    ×%-4d %s (%s)', $p['count'], $p['source'], $kind));
+            item('              ' . substr($pattern, 0, 140));
+        }
+        note('Identical repeats could be cached. Many variations of one query usually means one query per item in a loop — fetching them together is faster.');
+    } else {
+        good('No repeated queries during boot');
+    }
+}
+
+// ── Hook callbacks ────────────────────────────────────────────
 // $wp_filter is WordPress's global hook registry, populated as plugins
 // and themes call add_action()/add_filter() during load. By the time
-// wp eval-file runs (after plugins_loaded + init), it reflects the full
-// set of hooks registered for a typical front-end request.
+// this runs (after plugins_loaded + init) it reflects every callback
+// registered for this request.
 global $wp_filter;
-$hook_count = isset($wp_filter) ? count($wp_filter) : 0;
-row('Registered hook names', $hook_count);
 
-// Walk every hook and tally callbacks, priorities, and per-source counts
 $total_callbacks  = 0;
 $hooks_by_count   = []; // hook_name => callback count
-$callbacks_by_src = []; // plugin/theme slug => callback count
-$priority_spread  = []; // hook_name => [min_priority, max_priority]
+$hook_added       = []; // hook_name => callbacks added by plugins/theme/mu-plugins
+$hook_sources     = []; // hook_name => [source => count]
+$callbacks_by_src = []; // source => callback count
 
-// Known core hooks that are heavy by design — not worth flagging
-$core_hooks = [
-    'plugins_loaded', 'init', 'wp_loaded', 'wp', 'template_redirect',
-    'wp_head', 'wp_footer', 'wp_enqueue_scripts', 'admin_init',
-    'admin_menu', 'admin_notices', 'save_post', 'the_content',
-    'sanitize_text_field', 'esc_html', 'esc_attr',
-];
+// Find the file a callback lives in, so it can be attributed to a plugin/theme
+$callback_file = function ($fn): ?string {
+    try {
+        if (is_string($fn) && str_contains($fn, '::')) {
+            [$cls, $meth] = explode('::', $fn, 2);
+            return (new ReflectionMethod($cls, $meth))->getFileName() ?: null;
+        }
+        if (is_string($fn) && function_exists($fn)) {
+            return (new ReflectionFunction($fn))->getFileName() ?: null;
+        }
+        if (is_array($fn) && count($fn) === 2) {
+            $cls = is_object($fn[0]) ? get_class($fn[0]) : $fn[0];
+            return (new ReflectionMethod($cls, $fn[1]))->getFileName() ?: null;
+        }
+        if ($fn instanceof Closure) {
+            return (new ReflectionFunction($fn))->getFileName() ?: null;
+        }
+        if (is_object($fn) && method_exists($fn, '__invoke')) {
+            return (new ReflectionMethod($fn, '__invoke'))->getFileName() ?: null;
+        }
+    } catch (Throwable $e) {
+        // Fall through — counted as "unknown" below
+    }
+    return null;
+};
 
 if (isset($wp_filter)) {
     foreach ($wp_filter as $hook_name => $hook_obj) {
         if (!is_object($hook_obj) || !isset($hook_obj->callbacks)) continue;
-
-        $hook_cb_count = 0;
-        $priorities    = [];
-
-        foreach ($hook_obj->callbacks as $priority => $callbacks) {
-            $priorities[]   = (int) $priority;
-            $hook_cb_count += count($callbacks);
-
-            foreach ($callbacks as $cb_id => $cb_data) {
-                $fn = $cb_data['function'] ?? null;
-
-                // Resolve the callback to a file path for source attribution
-                try {
-                    if (is_string($fn) && function_exists($fn)) {
-                        $ref  = new ReflectionFunction($fn);
-                        $file = $ref->getFileName();
-                    } elseif (is_array($fn) && count($fn) === 2) {
-                        $ref  = is_object($fn[0])
-                            ? new ReflectionMethod(get_class($fn[0]), $fn[1])
-                            : new ReflectionMethod($fn[0], $fn[1]);
-                        $file = $ref->getFileName();
-                    } elseif ($fn instanceof Closure) {
-                        $ref  = new ReflectionFunction($fn);
-                        $file = $ref->getFileName();
-                    } else {
-                        $file = null;
-                    }
-                } catch (Throwable $e) {
-                    $file = null;
-                }
-
-                if ($file) {
-                    // Attribute to plugin, theme, mu-plugin, or core
-                    $src = source_of_file($file);
-                    $callbacks_by_src[$src] = ($callbacks_by_src[$src] ?? 0) + 1;
+        $hook_name = (string) $hook_name;
+        foreach ($hook_obj->callbacks as $callbacks) {
+            foreach ($callbacks as $cb_data) {
+                $file = $callback_file($cb_data['function'] ?? null);
+                $src  = $file ? source_of_file($file) : 'unknown';
+                $total_callbacks++;
+                $hooks_by_count[$hook_name]        = ($hooks_by_count[$hook_name] ?? 0) + 1;
+                $hook_sources[$hook_name][$src]    = ($hook_sources[$hook_name][$src] ?? 0) + 1;
+                $callbacks_by_src[$src]            = ($callbacks_by_src[$src] ?? 0) + 1;
+                if (is_added_source($src)) {
+                    $hook_added[$hook_name] = ($hook_added[$hook_name] ?? 0) + 1;
                 }
             }
         }
-
-        $total_callbacks              += $hook_cb_count;
-        $hooks_by_count[$hook_name]    = $hook_cb_count;
-        if ($priorities) {
-            $priority_spread[$hook_name] = [min($priorities), max($priorities)];
-        }
     }
 }
 
-row('Total hook callbacks', $total_callbacks, $total_callbacks > 5000 ? 'WARN' : 'OK');
+$added_callbacks = array_sum($hook_added);
+$core_callbacks  = $total_callbacks - $added_callbacks;
 
-// Callbacks by source
+heading('Hook callbacks:');
+row('Hooks with callbacks', count($hooks_by_count));
+row('Total hook callbacks', number_format($total_callbacks), $total_callbacks >= 5000 ? 'WARN' : 'OK');
+row('  from WordPress core/platform', number_format($core_callbacks));
+// Rough guide for code added on top of WordPress: <1,000 light,
+// 1,000–3,000 moderate, 3,000+ heavy.
+$added_status = $added_callbacks > 3000 ? 'WARN' : ($added_callbacks > 1000 ? 'INFO' : 'OK');
+row('  added by plugins/theme/mu-plugins', number_format($added_callbacks), $added_status);
+note('A callback is a piece of plugin or theme code attached to a WordPress event. More callbacks = more code loaded and checked on every uncached request.');
+if ($added_status === 'OK') {
+    note('Light — plugins and theme add relatively little.');
+} elseif ($added_status === 'INFO') {
+    note('Moderate — typical of a site with a page builder, WooCommerce or many plugins.');
+} else {
+    note('Heavy — plugins/theme attach a lot of code. Check the sources below for the biggest contributors.');
+}
+
+// ── Callbacks by source ──────────────────────────────────────
+$top_added_src = null; // [source, count, share of added callbacks %]
 if ($callbacks_by_src) {
     arsort($callbacks_by_src);
     heading('Callbacks by source:');
-    foreach ($callbacks_by_src as $src => $count) {
-        row('  ' . $src, $count);
-    }
-}
-
-// Top 15 hooks by callback count, excluding known-heavy core hooks
-arsort($hooks_by_count);
-$notable_hooks = array_filter(
-    $hooks_by_count,
-    fn($name) => !in_array($name, $core_hooks),
-    ARRAY_FILTER_USE_KEY
-);
-
-heading('Top 15 hooks by callback count (excluding routine core hooks):');
-$shown = 0;
-foreach ($notable_hooks as $name => $count) {
-    if ($shown++ >= 15) break;
-    $spread  = isset($priority_spread[$name])
-        ? ' [priority ' . $priority_spread[$name][0] . '–' . $priority_spread[$name][1] . ']'
-        : '';
-    $line = sprintf("    %-45s %d callbacks%s", substr($name, 0, 45), $count, $spread);
-    // Colour codes only in the terminal — they show up as junk in a browser
-    if ($count > 20) $line .= $is_cli ? " \033[0;33m[WARN]\033[0m" : ' [WARN]';
-    item($line);
-}
-
-// Hooks with unusually wide priority spreads (can indicate load-order conflicts)
-$wide_spread = array_filter($priority_spread, fn($p) => ($p[1] - $p[0]) > 100);
-if ($wide_spread) {
-    arsort($wide_spread); // sort by hook name; could sort by spread size
-    uasort($wide_spread, fn($a, $b) => ($b[1] - $b[0]) <=> ($a[1] - $a[0]));
-    heading('Hooks with wide priority spreads (possible load-order conflicts):');
     $shown = 0;
-    foreach ($wide_spread as $name => $p) {
-        if ($shown++ >= 10) break;
-        item(sprintf("    %-45s priority %d–%d (spread: %d)",
-            substr($name, 0, 45), $p[0], $p[1], $p[1] - $p[0]));
+    $rest_count = 0;
+    $rest_srcs  = 0;
+    foreach ($callbacks_by_src as $src => $count) {
+        if ($top_added_src === null && is_added_source($src) && $added_callbacks > 0) {
+            $top_added_src = [$src, $count, round($count / $added_callbacks * 100)];
+        }
+        if ($shown++ >= 15) { $rest_count += $count; $rest_srcs++; continue; }
+        row('  ' . $src, sprintf('%s (%d%%)', number_format($count), round($count / max(1, $total_callbacks) * 100)));
     }
+    if ($rest_srcs) {
+        item(sprintf('    … %d other sources (%s callbacks)', $rest_srcs, number_format($rest_count)));
+    }
+    if (isset($callbacks_by_src['unknown'])) {
+        note('"unknown" = callbacks whose code location couldn\'t be determined (e.g. internal PHP functions).');
+    }
+    if ($top_added_src && $top_added_src[2] >= 30 && $top_added_src[1] >= 300) {
+        warn(sprintf('%s accounts for %d%% of all plugin/theme callbacks — the biggest single contributor.',
+            $top_added_src[0], $top_added_src[2]));
+    }
+}
+
+// ── Hooks that run on every page ─────────────────────────────
+// These are where added callbacks actually cost time on normal page views.
+// "many times per page" hooks (e.g. gettext, which runs once for every
+// translated string) multiply any attached code by hundreds or thousands.
+$tag = fn(string $s) => $is_cli ? " \033[0;33m[$s]\033[0m" : " [$s]";
+$top_sources = function (string $hook) use ($hook_sources): string {
+    $srcs = array_filter($hook_sources[$hook] ?? [], fn($s) => is_added_source($s), ARRAY_FILTER_USE_KEY);
+    arsort($srcs);
+    $parts = [];
+    foreach (array_slice($srcs, 0, 3, true) as $s => $c) $parts[] = "$s $c";
+    return $parts ? implode(', ', $parts) : 'core only';
+};
+
+$hot_hooks        = []; // hook => added callbacks, for hooks that run on every page
+$repeat_hook_hits = []; // "many times per page" hooks with 3+ added callbacks
+foreach ($hooks_by_count as $hook => $count) {
+    $ctx = hook_context($hook);
+    if ($ctx === 'once per page' || $ctx === 'many times per page') {
+        $hot_hooks[$hook] = $hook_added[$hook] ?? 0;
+        if ($ctx === 'many times per page' && ($hook_added[$hook] ?? 0) >= 3) {
+            $repeat_hook_hits[$hook] = $hook_added[$hook];
+        }
+    }
+}
+arsort($hot_hooks);
+$hot_hooks = array_filter($hot_hooks, fn($n) => $n > 0);
+
+if ($hot_hooks) {
+    heading('Hooks that run on every page view (most plugin/theme code first):');
+    $shown = 0;
+    foreach ($hot_hooks as $hook => $added) {
+        if ($shown++ >= 12) break;
+        $ctx  = hook_context($hook);
+        $line = sprintf('    %-32s %4d total, %4d added — %s',
+            substr($hook, 0, 32), $hooks_by_count[$hook], $added, $ctx);
+        // Flag: repeated hooks with several added callbacks, or busy once-per-page hooks
+        if (($ctx === 'many times per page' && $added >= 3) || $added >= 50) $line .= $tag('WARN');
+        item($line);
+        item('        top: ' . $top_sources($hook));
+    }
+    note('"added" = callbacks from plugins/theme/mu-plugins. These run on every uncached page view.');
+    if ($repeat_hook_hits) {
+        note('Hooks marked "many times per page" run once per string/link/block — e.g. gettext runs for every translated string, so even small callbacks add up.');
+    }
+}
+
+// ── Busiest situational hooks ─────────────────────────────────
+// Registered, but only run in specific situations — useful context, but they
+// don't slow down normal front-end page views.
+$situational = array_filter($hook_added,
+    fn($n, $hook) => !in_array(hook_context((string) $hook), ['once per page', 'many times per page'], true),
+    ARRAY_FILTER_USE_BOTH);
+arsort($situational);
+if ($situational) {
+    heading('Busiest other hooks (only run in certain situations):');
+    $shown = 0;
+    foreach ($situational as $hook => $added) {
+        if ($shown++ >= 8) break;
+        item(sprintf('    %-32s %4d added — %s', substr((string) $hook, 0, 32), $added, hook_context((string) $hook)));
+    }
+    note('These only run in the admin, on save, over REST/AJAX, etc., so they rarely affect visitors.');
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -2911,6 +3137,35 @@ if (isset($hpos_option) && $hpos_option !== 'yes' && isset($total_order_count) &
     add_issue('medium', "HPOS (High-Performance Order Storage) is not enabled — with " . number_format($total_order_count) . " orders, enabling it will improve order query performance (WooCommerce → Settings → Advanced → Features)",
         'WooCommerce\'s High-Performance Order Storage isn\'t enabled. With ' . number_format($total_order_count) . ' orders, switching it on (WooCommerce → Settings → Advanced → Features) will make order searches and the orders screen noticeably faster.');
 
+// ── Queries & hooks (section 5) ──────────────────────────────
+if ($diag_boot_queries > 100)
+    add_issue('medium', "$diag_boot_queries database queries while WordPress loads — something is bypassing the object cache or querying on every load",
+        'Your site runs an unusually high number of database queries every time WordPress starts up, before any page content is built. Reducing these (usually by finding the plugin responsible) will speed up every uncached page view.');
+elseif ($diag_boot_queries > 30)
+    add_issue('low', "$diag_boot_queries database queries while WordPress loads (expected ~30 or fewer with an object cache)");
+if ($slow_boot_query && $slow_boot_query[0] > 0.05)
+    add_issue('medium', 'Slow query during boot: ' . ms($slow_boot_query[0]) . ' from ' . $slow_boot_query[1] . ' — runs on every uncached request',
+        'One database query that runs on every uncached page load is slow (' . ms($slow_boot_query[0]) . '). It comes from ' . $slow_boot_query[1] . ', so it is worth checking that plugin\'s settings or asking its developer about it.');
+// Repeated queries from plugins/theme only — core repeats aren't actionable.
+// $query_patterns is sorted by count, so stop at the first one under 10.
+$repeat_flagged = 0;
+foreach ($query_patterns as $p) {
+    if ($p['count'] < 10 || $repeat_flagged >= 3) break;
+    if (!is_added_source($p['source'])) continue;
+    $repeat_flagged++;
+    add_issue('low', "The same query (with different values) ran {$p['count']} times during boot from {$p['source']} — likely a loop that could be batched or cached");
+}
+if ($added_callbacks > 3000)
+    add_issue('low', 'Plugins/theme add ' . number_format($added_callbacks) . ' hook callbacks — a heavy code footprint on every uncached request'
+        . ($top_added_src ? " (largest: {$top_added_src[0]}, {$top_added_src[2]}%)" : ''),
+        'Your plugins and theme attach a large amount of code to WordPress, which runs on every uncached page view. Reviewing whether every plugin is still needed, or replacing heavy plugins with lighter alternatives, would reduce this.');
+if ($repeat_hook_hits) {
+    arsort($repeat_hook_hits);
+    $rh = [];
+    foreach (array_slice($repeat_hook_hits, 0, 3, true) as $h => $n) $rh[] = "$h ($n)";
+    add_issue('low', 'Plugin/theme code attached to hooks that run many times per page: ' . implode(', ', $rh) . ' — small costs multiply quickly');
+}
+
 // ── Front end (homepage HTML) ────────────────────────────────
 if (isset($home_html)) {
     if ($home_html['scripts'] > 20 || $home_html['stylesheets'] > 15)
@@ -2951,7 +3206,7 @@ if ($alloptions_risk === null && $memcached_like) add_win('alloptions fits comfo
 // Performance
 if (isset($ttfb) && $ttfb < 0.3)    add_win('Excellent TTFB (' . ms($ttfb) . ')');
 if ($template_results && !$slow_templates) add_win('All tested page types respond in under 600ms uncached');
-if ($savequeries_on && $wpdb->num_queries < 50) add_win('Low query count for this request');
+if ($diag_boot_queries <= 30)      add_win('Low database query count while WordPress loads (' . $diag_boot_queries . ')');
 
 // PHP / WordPress versions
 if (isset($php_recommended) && !version_compare(PHP_VERSION, $php_recommended, '<'))
