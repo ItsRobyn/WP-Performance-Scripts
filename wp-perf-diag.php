@@ -13,7 +13,7 @@
 
 // ── Bootstrap ────────────────────────────────────────────────
 define('WP_PERF_DIAG_START', microtime(true));
-define('WP_PERF_DIAG_VERSION', '1.1.3');
+define('WP_PERF_DIAG_VERSION', '1.1.4');
 
 // WP_CLI may not be defined yet when using `wp eval-file`; check SAPI first
 $is_cli = (php_sapi_name() === 'cli');
@@ -182,6 +182,13 @@ function note(string $msg): void {
     record(['type' => 'note', 'text' => $msg]);
     // Soft grey + italic for supplementary context
     $GLOBALS['out'][] = $is_cli ? "  \033[3;38;2;136;146;160m↳ $msg\033[0m" : "    ↳ $msg";
+}
+
+// A recommended next step for the figure just above it (shown as "→ …").
+// Used under any figure that isn't OK, so every warning says what to do.
+function act(string $msg): void {
+    record(['type' => 'action', 'text' => $msg]);
+    $GLOBALS['out'][] = '      → ' . $msg;
 }
 
 function warn(string $msg): void {
@@ -697,6 +704,8 @@ if ($php_current_major_minors) {
     $php_note   = $php_status === 'WARN' ? ' (consider upgrading to PHP 8.4+)' : '';
 }
 row('PHP Version', PHP_VERSION . $php_note, $php_status);
+note('Newer PHP versions run WordPress noticeably faster and get security fixes. OK = one of the two newest PHP branches.');
+if ($php_status !== 'OK') act('Change the PHP version in the Pressable dashboard after testing on a staging site');
 
 // WordPress version
 if ($wp_latest_ver) {
@@ -709,6 +718,7 @@ if ($wp_latest_ver) {
 } else {
     row('WordPress Version', $wp_current_ver . ' (could not check latest)', 'INFO');
 }
+if (!empty($wp_outdated)) act('Update WordPress core after a backup');
 // ── Multisite flag ───────────────────────────────────────────
 // On a multisite network most of this report (database, cron, cookies, page
 // checks, etc.) covers ONE site only — whichever site the script ran against.
@@ -726,18 +736,36 @@ if (is_multisite()) {
 } else {
     row('WP Multisite', 'No');
 }
-row('WP Debug',           defined('WP_DEBUG') && WP_DEBUG ? 'ON' : 'off', defined('WP_DEBUG') && WP_DEBUG ? 'WARN' : 'OK');
-row('WP Debug Log',       defined('WP_DEBUG_LOG') && WP_DEBUG_LOG ? 'ON' : 'off');
-row('Script Debug',       defined('SCRIPT_DEBUG') && SCRIPT_DEBUG ? 'ON' : 'off');
+// ── Debug settings ───────────────────────────────────────────
+// All three should be off on a live site: they add overhead to every request.
+heading('Debug settings (should all be off on a live site):');
+$dbg_on     = defined('WP_DEBUG') && WP_DEBUG;
+$dbg_log_on = defined('WP_DEBUG_LOG') && WP_DEBUG_LOG;
+$script_dbg = defined('SCRIPT_DEBUG') && SCRIPT_DEBUG;
+row('WP Debug', $dbg_on ? 'ON' : 'off', $dbg_on ? 'WARN' : 'OK');
+if ($dbg_on) act("Turn off on live sites: define('WP_DEBUG', false); in wp-config.php — it adds overhead and can show errors to visitors");
+// WP_DEBUG_LOG only does anything while WP_DEBUG is on
+row('WP Debug Log', $dbg_log_on ? ($dbg_on ? 'ON (writing to debug.log)' : 'ON (inactive — WP_DEBUG is off)') : 'off',
+    $dbg_log_on && $dbg_on ? 'WARN' : 'OK');
+if ($dbg_log_on && $dbg_on) act('Writes every notice to disk; turn off once finished (log size is in section 9)');
+row('Script Debug', $script_dbg ? 'ON' : 'off', $script_dbg ? 'WARN' : 'OK');
+if ($script_dbg) act("Loads unminified core JS/CSS for every visitor — define('SCRIPT_DEBUG', false);");
+
+// ── Memory limits ────────────────────────────────────────────
+heading('Memory limits:');
+note('WP Memory Limit applies to front-end requests, WP Max Memory Limit to the admin, and PHP memory_limit is the hard cap above both.');
 row('WP Memory Limit',    WP_MEMORY_LIMIT);
 row('WP Max Memory Limit', defined('WP_MAX_MEMORY_LIMIT') ? WP_MAX_MEMORY_LIMIT : 'not set');
-row('PHP memory_limit',   ini_get('memory_limit'));
+row('PHP memory_limit',   ini_get('memory_limit') . ($is_cli ? ' (WP-CLI process — web requests may differ)' : ''));
+note('Higher limits do not make a site faster — they only stop "out of memory" errors. Actual memory used at boot is in section 5b.');
 // PHP OPcache statistics are only reliable in a web/FPM context — opcache_get_status()
 // always returns false in WP-CLI (opcache.enable_cli is off by default).
 // NOTE: these are generic PHP OPcache figures for the web process. They are NOT used
 // to decide whether Pressable's User OPcache feature is enabled — the script doesn't
 // check that (see the User OPcache assessment section near the end).
 $opcache_stats = null; // populated in web mode only; read by the OPcache detail checks
+heading('PHP OPcache (server-level):');
+note('OPcache keeps compiled PHP in memory so it isn\'t recompiled on every request. These are server-wide figures (not User OPcache, see section 13); problems here are for the platform team.');
 if ($is_cli) {
     row('PHP OPcache stats', 'Only available when run via browser', 'INFO');
 } elseif (!function_exists('opcache_get_status')) {
@@ -755,41 +783,58 @@ if ($is_cli) {
         $wasted = $op['memory_usage']['wasted_memory'] ?? 0;
         $total  = $used + $free + $wasted;
         $pct    = $total ? round(($used + $wasted) / $total * 100) : 0;
-        row('OPcache memory usage', bytes($used) . ' / ' . bytes($total) . " ($pct% incl. wasted)", $pct > 90 ? 'WARN' : 'OK');
+        row('OPcache memory usage', bytes($used) . ' / ' . bytes($total) . " ($pct% incl. wasted; WARN >90%)", $pct > 90 ? 'WARN' : 'OK');
+        if ($pct > 90) act('Nearly full — once full, OPcache restarts and recompiles everything. Escalate if restarts (below) are above 0');
         $wasted_pct = round($op['memory_usage']['current_wasted_percentage'] ?? 0, 1);
-        row('OPcache wasted memory', bytes($wasted) . " ($wasted_pct%)", $wasted_pct > 10 ? 'WARN' : 'OK');
+        row('OPcache wasted memory', bytes($wasted) . " ($wasted_pct%; WARN >10%)", $wasted_pct > 10 ? 'WARN' : 'OK');
+        if ($wasted_pct > 10) act('Memory held by outdated copies of changed files; it is reclaimed on the next restart. Only a concern alongside high memory usage');
         row('OPcache cached scripts', $op['opcache_statistics']['num_cached_scripts'] ?? 'n/a');
-        row('OPcache hit rate',
-            isset($op['opcache_statistics']['opcache_hit_rate'])
-                ? round($op['opcache_statistics']['opcache_hit_rate'], 2) . '%'
-                : 'n/a',
-            ($op['opcache_statistics']['opcache_hit_rate'] ?? 100) < 80 ? 'WARN' : 'OK');
+        note('Number of compiled PHP files held in memory — compare with opcache.max_accelerated_files below.');
+        $hit_rate = $op['opcache_statistics']['opcache_hit_rate'] ?? null;
+        row('OPcache hit rate', $hit_rate !== null ? round($hit_rate, 2) . '% (WARN <80%)' : 'n/a',
+            ($hit_rate ?? 100) < 80 ? 'WARN' : 'OK');
+        if (($hit_rate ?? 100) < 80) act('Code is often being recompiled — usually because OPcache is too small or restarting. Escalate to the platform team');
         // Restarts: OOM = ran out of memory; hash = ran out of key slots. Either
         // means OPcache threw away everything it had compiled and started again.
         $oom_restarts  = (int) ($op['opcache_statistics']['oom_restarts'] ?? 0);
         $hash_restarts = (int) ($op['opcache_statistics']['hash_restarts'] ?? 0);
-        row('OPcache restarts (OOM / hash)', "$oom_restarts / $hash_restarts", ($oom_restarts + $hash_restarts) > 0 ? 'WARN' : 'OK');
+        row('OPcache restarts (OOM / hash)', "$oom_restarts / $hash_restarts (WARN >0)", ($oom_restarts + $hash_restarts) > 0 ? 'WARN' : 'OK');
+        if (($oom_restarts + $hash_restarts) > 0) act('OPcache ran out of memory (OOM) or file slots (hash) and threw away all compiled code. Escalate if this keeps increasing');
         if (isset($op['interned_strings_usage'])) {
             $isu = $op['interned_strings_usage'];
             $is_pct = !empty($isu['buffer_size']) ? round($isu['used_memory'] / $isu['buffer_size'] * 100) : 0;
-            row('OPcache interned strings', bytes((int) $isu['used_memory']) . ' / ' . bytes((int) $isu['buffer_size']) . " ($is_pct%)",
+            row('OPcache interned strings', bytes((int) $isu['used_memory']) . ' / ' . bytes((int) $isu['buffer_size']) . " ($is_pct%; WARN >90%)",
                 $is_pct > 90 ? 'WARN' : 'OK');
+            if ($is_pct > 90) act('Shared buffer for repeated strings is nearly full; once full, PHP stops sharing them and uses more memory. Escalate if persistent');
         }
         if (function_exists('opcache_get_configuration')) {
             $opc = opcache_get_configuration();
             if (is_array($opc)) {
                 $d = $opc['directives'] ?? [];
                 row('opcache.max_accelerated_files', $d['opcache.max_accelerated_files'] ?? 'n/a');
+                note('Maximum number of PHP files OPcache can hold. Section 5b compares it with the number of PHP files on disk.');
                 $vt = !empty($d['opcache.validate_timestamps']);
                 row('opcache.validate_timestamps', $vt ? 'on (revalidate every ' . ($d['opcache.revalidate_freq'] ?? '?') . 's)' : 'off');
+                note($vt ? 'PHP checks for changed files at this interval, so code edits take effect without a restart (normal).'
+                         : 'PHP never checks for changed files — code edits need an OPcache reset to take effect.');
                 $jit = $d['opcache.jit'] ?? null;
-                if ($jit !== null) row('opcache.jit', $jit === '' || $jit === false ? 'off' : (string) $jit);
+                if ($jit !== null) {
+                    row('opcache.jit', $jit === '' || $jit === false ? 'off' : (string) $jit);
+                    note('JIT mainly speeds up maths-heavy code; WordPress gains little from it either way.');
+                }
             }
         }
     }
 }
-row('PHP max_execution_time', ini_get('max_execution_time') . 's');
+heading('PHP limits:');
+$max_exec = (int) ini_get('max_execution_time');
+row('PHP max_execution_time', $max_exec === 0 ? '0 (no limit' . ($is_cli ? ' — normal for WP-CLI)' : ')') : $max_exec . 's');
+note('How long one request may run before PHP stops it. Long imports, exports or cron jobs that hit this fail part-way; normal page views should finish far sooner.');
 row('PHP realpath_cache_size', ini_get('realpath_cache_size'));
+note('Memory PHP uses to remember resolved file paths. Sites loading thousands of PHP files (section 5b) benefit from a larger value — a server-level setting.');
+
+// Site identity — shown for reference, no rating needed
+heading('Site details:');
 
 // Server Software only shown for non-CLI (not meaningful when running via WP-CLI)
 if (!$is_cli && isset($_SERVER['SERVER_SOFTWARE'])) {
@@ -843,6 +888,7 @@ $tables = $wpdb->get_results("SHOW TABLE STATUS");
 if ($tables) {
     usort($tables, fn($a, $b) => (($b->Data_length + $b->Index_length) <=> ($a->Data_length + $a->Index_length)));
     heading('Top tables by size:');
+    note('Where the database space goes. Big tables slow backups and any query that scans them; a plugin table near the top is the first place to look for old data.');
     foreach (array_slice($tables, 0, 15) as $t) {
         $size = (int)$t->Data_length + (int)$t->Index_length;
         $rows = number_format((int)$t->Rows);
@@ -894,8 +940,10 @@ $autoload_rows   = $wpdb->get_results("
 $autoload_size  = array_sum(array_map(fn($r) => (int) $r->size, $autoload_rows));
 $autoload_count = count($autoload_rows);
 $autoload_kb    = round($autoload_size / 1024, 1);
-row('Autoloaded options', "$autoload_count rows / {$autoload_kb} KB",
+row('Autoloaded options', "$autoload_count rows / {$autoload_kb} KB (WARN >200 KB, BAD >800 KB)",
     $autoload_kb > 800 ? 'BAD' : ($autoload_kb > 200 ? 'WARN' : 'OK'));
+note('Settings loaded on every request, before anything else. The bigger this is, the more every uncached page and admin screen pays — and it must fit in one Memcached item (section 3).');
+if ($autoload_kb > 200) act('See the largest options and their sources below; remove leftovers from removed plugins and set big non-essential options to not autoload (wp option set-autoload <name> off)');
 
 // Any single autoloaded option over 100 KB is worth naming on its own
 $huge_autoloads = array_filter($autoload_rows, fn($r) => (int) $r->size > 102400);
@@ -903,6 +951,7 @@ $huge_autoloads = array_filter($autoload_rows, fn($r) => (int) $r->size > 102400
 if ($autoload_kb > 200) {
     // Show biggest autoloaded options (rows are already sorted largest first)
     heading('Largest autoloaded options:');
+    note('[owner] is a best guess from the option name. Options over 100 KB [WARN] are worth checking individually.');
     foreach (array_slice($autoload_rows, 0, 10) as $opt) {
         [$owner] = attribute_name($opt->option_name);
         row('    ' . substr($opt->option_name, 0, 40), bytes((int)$opt->size) . "  [$owner]",
@@ -921,6 +970,7 @@ foreach ($autoload_rows as $r) {
 uasort($autoload_by_owner, fn($a, $b) => $b['bytes'] <=> $a['bytes']);
 if ($autoload_kb > 100) {
     heading('Autoloaded data by source (best-effort, by option name prefix):');
+    note('Which plugin (probably) owns the autoloaded data — the top entry is where a clean-up will have most effect.');
     foreach (array_slice($autoload_by_owner, 0, 8, true) as $owner => $info) {
         row('    ' . substr($owner, 0, 40), bytes($info['bytes']) . ' in ' . $info['count'] . ' option(s)');
     }
@@ -1051,24 +1101,31 @@ if (is_multisite()) {
     ", $like_st, $like_stt));
 }
 $expired_transients = $expired_regular + $expired_site;
-row('Transients (DB)',      $transient_count,    (int)$transient_count > 1000 ? 'WARN' : 'OK');
-row('Expired transients',  $expired_transients, (int)$expired_transients > 100 ? 'WARN' : 'OK');
+row('Transients (DB)',      $transient_count . ' (WARN >1,000)',    (int)$transient_count > 1000 ? 'WARN' : 'OK');
+note('Temporary cached data. With a persistent object cache most transients live in Memcached, so a large number in the database usually means a plugin bypasses it or they were left from before.');
+if ((int) $transient_count > 1000) act('Check which prefixes dominate (wp transient list), and clear expired ones');
+row('Expired transients',  $expired_transients . ' (WARN >100)', (int)$expired_transients > 100 ? 'WARN' : 'OK');
+if ((int) $expired_transients > 100) act('wp transient delete --expired' . (is_multisite() ? ' (add --network for site transients)' : ''));
 if (is_multisite()) {
     note("Includes network-wide site transients (wp_sitemeta): $site_transient_count total, $expired_site expired.");
 }
 
 // Post revisions
 $revision_count = $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type = 'revision'");
-row('Post revisions',      $revision_count,     (int)$revision_count > 500 ? 'WARN' : 'OK');
-row('WP_POST_REVISIONS',   defined('WP_POST_REVISIONS') ? WP_POST_REVISIONS : 'default (unlimited)');
+row('Post revisions',      number_format((int) $revision_count) . ' (WARN >500)', (int)$revision_count > 500 ? 'WARN' : 'OK');
+row('WP_POST_REVISIONS',   defined('WP_POST_REVISIONS') ? var_export(WP_POST_REVISIONS, true) : 'default (unlimited)');
+note('Every save keeps a full copy of the post (page builders store large ones). They bloat wp_posts/postmeta and backups but don\'t affect front-end speed directly.');
+if ((int) $revision_count > 500) act("Limit with define('WP_POST_REVISIONS', 5); then prune old revisions after a backup");
 
 // Trash
 $trash_posts = $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_status = 'trash'");
 row('Trashed posts',       $trash_posts);
+note('Emptied automatically after 30 days by default.');
 
 // Spam comments
 $spam_comments = $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->comments} WHERE comment_approved = 'spam'");
-row('Spam comments',       $spam_comments, (int)$spam_comments > 500 ? 'WARN' : 'OK');
+row('Spam comments',       $spam_comments . ' (WARN >500)', (int)$spam_comments > 500 ? 'WARN' : 'OK');
+if ((int) $spam_comments > 500) act('Empty spam (Comments → Spam) — it only takes up database space');
 
 // ── DB: Table fragmentation ──────────────────────────────────
 // Data_free is already in the SHOW TABLE STATUS results we fetched above.
@@ -1087,10 +1144,11 @@ if ($tables) {
     if ($fragmented) {
         arsort($fragmented);
         heading('Fragmented tables (>1 MB wasted, ≥10% overhead):');
+        note('Space left behind by deleted rows. Mostly a disk-space issue; can slightly slow full-table scans.');
         foreach (array_slice($fragmented, 0, 10, true) as $tname => $info) {
             row('  ' . $tname, bytes($info['free']) . ' free (' . $info['pct'] . '% overhead)', 'WARN');
         }
-        note('Run OPTIMIZE TABLE or use WP-CLI: wp db optimize');
+        act('Run OPTIMIZE TABLE on these tables off-peak (wp db optimize does every table)');
     } else {
         good('No significant table fragmentation detected');
     }
@@ -1111,7 +1169,8 @@ foreach ($tables ?: [] as $t) {
 }
 if ($myisam_tables) {
     row('MyISAM tables', count($myisam_tables), 'WARN');
-    note('Convert to InnoDB: ' . implode(', ', array_slice($myisam_tables, 0, 8)) . (count($myisam_tables) > 8 ? ', …' : ''));
+    note('MyISAM locks the whole table on every write, so busy tables queue up; InnoDB locks single rows and is crash-safe.');
+    act('Convert to InnoDB (ALTER TABLE … ENGINE=InnoDB, off-peak, after a backup): ' . implode(', ', array_slice($myisam_tables, 0, 8)) . (count($myisam_tables) > 8 ? ', …' : ''));
 } elseif ($tables) {
     row('MyISAM tables', 0, 'OK');
 }
@@ -1120,8 +1179,11 @@ if ($charset_counts) {
     $cs_display = implode(', ', array_map(fn($cs, $n) => "$cs ($n)", array_keys($charset_counts), $charset_counts));
     $legacy_cs  = array_diff(array_keys($charset_counts), ['utf8mb4']);
     row('Table character sets', $cs_display, count($charset_counts) > 1 ? 'WARN' : ($legacy_cs ? 'INFO' : 'OK'));
+    note('utf8mb4 is the WordPress standard (supports all characters, including emoji).');
     if (count($charset_counts) > 1) {
-        note('Mixed character sets slow down joins between tables — standardise on utf8mb4');
+        act('Mixed character sets slow joins between tables — standardise on utf8mb4 after a backup');
+    } elseif ($legacy_cs) {
+        act('Convert to utf8mb4 after a backup when convenient');
     }
 }
 
@@ -1158,22 +1220,24 @@ $leftover_tables = array_filter($plugin_tables, fn($p) => in_array($p['state'], 
 if ($plugin_tables) {
     uasort($plugin_tables, fn($a, $b) => $b['bytes'] <=> $a['bytes']);
     heading('Non-core tables by source (best-effort, by table name):');
+    note('Tables added by plugins, grouped by (probable) owner, with whether that plugin is still active.');
     foreach (array_slice($plugin_tables, 0, 12, true) as $owner => $info) {
         $status = match ($info['state']) { 'not installed' => 'WARN', 'inactive' => 'INFO', default => '' };
         $suffix = in_array($info['state'], ['inactive', 'not installed'], true) ? " — plugin {$info['state']}" : '';
         row('    ' . substr($owner, 0, 40), bytes($info['bytes']) . ' in ' . count($info['tables']) . ' table(s)' . $suffix, $status);
     }
     if ($leftover_tables) {
-        note('Tables from inactive/removed plugins can usually be dropped — take a backup and confirm the plugin is no longer needed first');
+        act('Tables from inactive/removed plugins can usually be dropped — take a backup and confirm the plugin is no longer needed first');
     }
 }
 if ($big_log_tables) {
     arsort($big_log_tables);
     heading('Large log/history tables (>50 MB):');
+    note('Plugins that log activity (security, email, redirects) often keep everything forever.');
     foreach ($big_log_tables as $name => $size) {
         row('    ' . $name, bytes($size), 'WARN');
     }
-    note('Log tables can usually be trimmed or have their retention reduced in the owning plugin\'s settings');
+    act('Reduce retention in the owning plugin\'s settings, then trim old entries');
 }
 if ($foreign_tables) {
     row('Tables with a different prefix', count($foreign_tables), 'INFO');
@@ -1183,6 +1247,7 @@ if ($foreign_tables) {
 
 // ── DB: Missing indexes on core tables ──────────────────────
 heading('Core table index checks:');
+note('WordPress relies on these indexes for its common queries. A missing one turns quick lookups into full-table scans.');
 $index_checks = [
     $wpdb->posts    => ['post_author', 'post_status', 'post_type', 'post_parent', 'post_date'],
     $wpdb->postmeta => ['post_id', 'meta_key'],
@@ -1206,6 +1271,7 @@ foreach ($index_checks as $table => $required_cols) {
         }
     }
 }
+if ($index_issues > 0) act('Re-create the missing indexes after a backup (compare with a fresh install\'s table structure)');
 if ($index_issues === 0) {
     good('All checked core table indexes present');
 }
@@ -1221,10 +1287,11 @@ if ($heavy_ok($wpdb->postmeta)) {
         LEFT JOIN {$wpdb->posts} p ON p.ID = pm.post_id
         WHERE p.ID IS NULL
     ");
-    row('Orphaned postmeta rows', $orphaned_postmeta,
+    row('Orphaned postmeta rows', $orphaned_postmeta . ' (WARN >1,000)',
         (int)$orphaned_postmeta > 1000 ? 'WARN' : ((int)$orphaned_postmeta > 0 ? 'INFO' : 'OK'));
+    note('Post data whose post no longer exists — dead weight in one of the busiest tables.');
     if ((int)$orphaned_postmeta > 1000) {
-        note('Clean up with: DELETE pm FROM ' . $wpdb->postmeta . ' pm LEFT JOIN ' . $wpdb->posts . ' p ON p.ID = pm.post_id WHERE p.ID IS NULL');
+        act('After a backup: DELETE pm FROM ' . $wpdb->postmeta . ' pm LEFT JOIN ' . $wpdb->posts . ' p ON p.ID = pm.post_id WHERE p.ID IS NULL');
     }
 } else {
     row('Orphaned postmeta rows', $heavy_skip_reason($wpdb->postmeta), 'INFO');
@@ -1238,8 +1305,10 @@ if ($heavy_ok($wpdb->usermeta)) {
         LEFT JOIN {$wpdb->users} u ON u.ID = um.user_id
         WHERE u.ID IS NULL
     ");
-    row('Orphaned usermeta rows', $orphaned_usermeta,
+    row('Orphaned usermeta rows', $orphaned_usermeta . ' (WARN >500)',
         (int)$orphaned_usermeta > 500 ? 'WARN' : ((int)$orphaned_usermeta > 0 ? 'INFO' : 'OK'));
+    note('User data whose user no longer exists — usually left by a plugin when users were deleted directly in the database.');
+    if ((int)$orphaned_usermeta > 500) act('Remove after a backup (same approach as orphaned postmeta, joining on wp_users)');
 } else {
     row('Orphaned usermeta rows', $heavy_skip_reason($wpdb->usermeta), 'INFO');
 }
@@ -1259,6 +1328,7 @@ if ($heavy_ok($wpdb->postmeta)) {
     ") ?: [];
     if ($meta_keys) {
         heading('Largest postmeta keys:');
+        note('postmeta is read for nearly every post shown. Page builders (e.g. _elementor_data) and SEO plugins are the usual biggest users; large keys from inactive plugins are leftovers.');
         foreach (array_slice($meta_keys, 0, 12) as $mk) {
             [$owner] = attribute_name((string) $mk->meta_key);
             row('    ' . substr((string) $mk->meta_key, 0, 40),
@@ -1270,6 +1340,7 @@ if ($heavy_ok($wpdb->postmeta)) {
         }
         arsort($postmeta_by_owner);
         heading('postmeta by source (top 200 keys, best-effort):');
+        note('Same data grouped by (probable) plugin. Over 100 MB from one source is flagged in the findings below.');
         foreach (array_slice($postmeta_by_owner, 0, 6, true) as $owner => $size) {
             row('    ' . substr($owner, 0, 40), bytes($size));
         }
@@ -1348,6 +1419,8 @@ section('3. OBJECT CACHE');
 $using_external_cache = wp_using_ext_object_cache();
 row('External object cache', $using_external_cache ? 'YES' : 'No (using DB)',
     $using_external_cache ? 'OK' : 'WARN');
+note('A persistent object cache (Memcached) keeps settings and query results in memory between requests, so WordPress needs far fewer database queries.');
+if (!$using_external_cache) act('The object cache isn\'t active — check wp-content/object-cache.php hasn\'t been removed or replaced by a plugin');
 
 // Detect cache type
 $cache_type = 'None';
@@ -1359,6 +1432,7 @@ if (file_exists(WP_CONTENT_DIR . '/object-cache.php')) {
     else $cache_type = 'Custom drop-in';
 }
 row('Detected cache backend', $cache_type);
+note('Memcached is expected on this platform. A different drop-in usually comes from a caching plugin replacing it.');
 
 // Batcache check
 $batcache_active = file_exists(WP_CONTENT_DIR . '/advanced-cache.php');
@@ -1366,6 +1440,10 @@ $batcache_content = $batcache_active ? file_get_contents(WP_CONTENT_DIR . '/adva
 $is_batcache = $batcache_active && stripos($batcache_content, 'batcache') !== false;
 row('Batcache (advanced-cache.php)', $is_batcache ? 'Present' : ($batcache_active ? 'Other drop-in present' : 'Not found'),
     $is_batcache ? 'OK' : 'INFO');
+note('Batcache is the platform page cache: it serves whole pages from memory to logged-out visitors without running WordPress.');
+if (!$is_batcache) act($batcache_active
+    ? 'Another plugin\'s advanced-cache.php has replaced Batcache — usually a caching plugin (section 4); remove it to restore platform caching'
+    : 'Page caching drop-in is missing — check WP_CACHE and whether a plugin removed advanced-cache.php');
 
 // Check for Batcache customisations (max_age, seconds, times)
 // The $batcache global is consumed by advanced-cache.php during early bootstrap,
@@ -1397,12 +1475,14 @@ if ($is_batcache) {
         row('Batcache customisations', implode(', ', $bc_parts), 'OK');
     } else {
         row('Batcache customisations', 'none detected — using defaults', 'INFO');
-        note('Extend cache lifetime in wp-config.php: max_age=86400, seconds=0, times=1');
+        note('With the defaults, pages are only cached after repeat visits and expire quickly, so fewer visitors get a cached page.');
+        act('Extend cache lifetime in wp-config.php: max_age=86400, seconds=0, times=1');
     }
 }
 
 row('WP_CACHE constant', defined('WP_CACHE') && WP_CACHE ? 'true' : 'false',
     defined('WP_CACHE') && WP_CACHE ? 'OK' : 'WARN');
+if (!(defined('WP_CACHE') && WP_CACHE)) act("WordPress ignores advanced-cache.php (Batcache) unless define('WP_CACHE', true); is in wp-config.php");
 
 // Test a cache round-trip
 $test_key = 'wp_perf_diag_test_' . time();
@@ -1412,6 +1492,8 @@ $retrieved = wp_cache_get($test_key, 'perf_diag_test');
 $cache_works = ($retrieved === $test_val);
 wp_cache_delete($test_key, 'perf_diag_test');
 row('Cache set/get round-trip', $cache_works ? 'Working' : 'FAILED', $cache_works ? 'OK' : 'BAD');
+note('Writes a test value to the object cache and reads it back.');
+if (!$cache_works) act('The object cache isn\'t storing data — every request falls back to the database. Escalate');
 
 // ── alloptions size vs Memcached item limit ──────────────────
 // WordPress stores ALL autoloaded options as one cache item ('alloptions').
@@ -1426,12 +1508,13 @@ if ($memcached_like) {
     if ($alloptions_bytes >= 1000000)    $alloptions_risk = 'BAD';
     elseif ($alloptions_bytes >= 800000) $alloptions_risk = 'WARN';
 }
-row('alloptions cache item size', bytes($alloptions_bytes) . ($memcached_like ? ' (Memcached limit ~1 MB)' : ''),
+row('alloptions cache item size', bytes($alloptions_bytes) . ($memcached_like ? ' (WARN ≥800 KB, BAD ≥1 MB limit)' : ''),
     $alloptions_risk ?? 'OK');
+note('All autoloaded options are cached as one item. If it\'s too big to store, the object cache silently stops helping with them.');
 if ($alloptions_risk === 'BAD') {
-    note('Too big to store in Memcached — every request reloads autoloaded options from the database');
+    act('Too big to store — every request reloads autoloaded options from the database. Reduce them (section 2)');
 } elseif ($alloptions_risk === 'WARN') {
-    note('Approaching the Memcached 1 MB item limit — reduce autoloaded options before it tips over');
+    act('Approaching the limit — reduce autoloaded options (section 2) before it tips over');
 }
 
 // ── Object cache hit rate (this run) ─────────────────────────
@@ -1445,8 +1528,9 @@ if (is_object($oc) && isset($oc->cache_hits, $oc->cache_misses)
     if ($oc_total > 0) {
         $oc_hit_rate = round((int) $oc->cache_hits / $oc_total * 100, 1);
         row('Object cache hit rate (this run)', "$oc_hit_rate% (" . number_format((int) $oc->cache_hits) . ' hits / '
-            . number_format((int) $oc->cache_misses) . ' misses)', $oc_hit_rate < 70 ? 'WARN' : 'OK');
-        note('Measured while booting WordPress for this script — a rough indicator only');
+            . number_format((int) $oc->cache_misses) . ' misses; WARN <70%)', $oc_hit_rate < 70 ? 'WARN' : 'OK');
+        note('Share of cache lookups answered from memory while WordPress loaded for this script — a rough indicator only. Misses go to the database.');
+        if ($oc_hit_rate < 70) act('Re-run to rule out a cold cache; if it stays low, compare with "Queries during boot" in section 5');
     }
 }
 
@@ -1469,18 +1553,21 @@ if (is_object($oc) && isset($oc->mc) && is_array($oc->mc) && $oc->mc) {
     $srv = is_array($raw) ? reset($raw) : null; // one entry per server; show the first
     if (is_array($srv) && isset($srv['get_hits'], $srv['get_misses'])) {
         heading('Memcached server stats (since last restart):');
+        note('Server-wide figures (may be shared with other sites) — useful to spot memory pressure, not to judge this site alone.');
         $mc_total = (int) $srv['get_hits'] + (int) $srv['get_misses'];
         $mc_rate  = $mc_total ? round($srv['get_hits'] / $mc_total * 100, 1) : null;
-        if ($mc_rate !== null) row('  Hit rate', "$mc_rate%", $mc_rate < 80 ? 'WARN' : 'OK');
+        if ($mc_rate !== null) row('  Hit rate', "$mc_rate% (WARN <80%)", $mc_rate < 80 ? 'WARN' : 'OK');
+        if ($mc_rate !== null && $mc_rate < 80) act('Often memory pressure — check evictions below');
         if (isset($srv['bytes'], $srv['limit_maxbytes']) && (int) $srv['limit_maxbytes'] > 0) {
             $mc_mem_pct = round($srv['bytes'] / $srv['limit_maxbytes'] * 100);
             row('  Memory used', bytes((int) $srv['bytes']) . ' / ' . bytes((int) $srv['limit_maxbytes']) . " ($mc_mem_pct%)");
         }
         if (isset($srv['evictions'])) {
-            row('  Evictions', number_format((int) $srv['evictions']), (int) $srv['evictions'] > 10000 ? 'WARN' : 'OK');
-            if ((int) $srv['evictions'] > 10000) note('Items are being pushed out of memory early — the cache is under memory pressure');
+            row('  Evictions', number_format((int) $srv['evictions']) . ' (WARN >10,000)', (int) $srv['evictions'] > 10000 ? 'WARN' : 'OK');
+            note('Items removed early to make room. A high count means the cache is too small for what is stored in it.');
+            if ((int) $srv['evictions'] > 10000) act('Reduce what the site stores (large autoload, big transients); escalate if memory pressure persists');
         }
-        if (isset($srv['curr_items'])) row('  Items stored', number_format((int) $srv['curr_items']));
+        if (isset($srv['curr_items'])) row('  Items stored', number_format((int) $srv['curr_items']) . ' (context)');
     }
 }
 
@@ -1505,10 +1592,15 @@ section('4. PLUGINS');
 $update_transient = get_site_transient('update_plugins');
 $plugins_needing_update = isset($update_transient->response) ? count($update_transient->response) : 0;
 
+$inactive_count = count($all_plugins) - count($active_plugins);
 row('Total plugins (installed)', count($all_plugins));
-row('Active plugins',            count($active_plugins), count($active_plugins) > 30 ? 'WARN' : 'OK');
-row('Inactive plugins',          count($all_plugins) - count($active_plugins));
+row('Active plugins',            count($active_plugins) . ' (WARN >30)', count($active_plugins) > 30 ? 'WARN' : 'OK');
+note('Every active plugin adds code to each uncached request. What each plugin does matters more than the count — sections 5 and 5b show which ones are heaviest.');
+if (count($active_plugins) > 30) act('Review the list below for plugins that are no longer needed or overlap (e.g. two SEO or two security plugins)');
+row('Inactive plugins',          $inactive_count);
+if ($inactive_count > 0) note('Inactive plugins don\'t slow the site, but their files stay on disk and can still be a security risk if outdated. Delete any that aren\'t needed.');
 row('Plugins needing updates',   $plugins_needing_update, $plugins_needing_update > 0 ? 'WARN' : 'OK');
+if ($plugins_needing_update > 0) act('Update after a backup (list below) — updates often include performance and security fixes');
 
 // List plugins with available updates
 if ($plugins_needing_update > 0 && isset($update_transient->response)) {
@@ -1642,35 +1734,50 @@ if ($found_disallowed) {
         row('  ' . $info['name'], 'DISALLOWED', 'BAD');
         note($info['reason']);
     }
+    act('Remove these — the platform blocks them from running, so they do nothing but take up space');
 }
 
 // ── Display: notable active plugins ─────────────────────────
-// Is a page builder active? Used by the revisions advice (section 11) and the
-// User OPcache assessment (section 14).
+// Is a page builder active? Used by the revisions advice (section 10) and the
+// User OPcache assessment (section 13).
 $has_builder = !empty(array_filter($found_perf_plugins, fn($p) => $p[1] === 'builder'));
 
 if ($found_perf_plugins) {
     heading('Notable active plugins:');
+    note('Plugins known to conflict with the platform or to add noticeable load. Listed so you know what to look at first — not all need action.');
+    // Why each plugin type is listed (for the types that are context, not a problem)
+    $type_reason = [
+        'object-cache' => 'object cache backend — check it matches the platform cache (section 3)',
+        'builder'      => 'page builder — heavier pages and more revisions; see sections 5b and 10',
+        'ecommerce'    => 'WooCommerce — see section 11',
+        'forms'        => 'form plugin — stored entries can grow the database',
+        'security'     => 'security plugin — scanning/logging can add CPU and database writes',
+        'seo'          => 'SEO plugin — usually fine; can add large options or tables',
+        'analytics'    => 'analytics — adds front-end scripts and outbound API calls',
+        'monitoring'   => 'monitoring agent — small overhead on every request',
+        'heavy'        => 'known to add significant load — check it is needed',
+    ];
     foreach ($found_perf_plugins as $slug => $p) {
         [$name, $type] = $p;
         switch ($type) {
             case 'cache-incompatible':
-                row('  ' . $name, 'caching plugin — incompatible with platform caching, should be removed', 'BAD');
+                row('  ' . $name, 'caching plugin — incompatible with platform caching', 'BAD');
+                act('Deactivate and remove — Batcache and the edge cache already handle page caching');
                 break;
             case 'cache-optimiser':
-                row('  ' . $name, 'optimisation suite — verify caching features aren\'t conflicting with Batcache', 'WARN');
+                row('  ' . $name, 'optimisation suite — may include page caching', 'WARN');
+                act('Turn off its page-caching features; keep only asset optimisation if wanted');
                 break;
             case 'ssl-unnecessary':
-                row('  ' . $name, 'SSL is handled by the platform — this plugin is unnecessary', 'WARN');
+                row('  ' . $name, 'SSL is handled by the platform', 'WARN');
+                act('Usually safe to remove — check its redirect settings first');
                 break;
             case 'debug':
-                row('  ' . $name, 'diagnostic plugin — should be deactivated in production', 'WARN');
-                break;
-            case 'object-cache':
-                row('  ' . $name, '[object-cache]');
+                row('  ' . $name, 'diagnostic plugin', 'WARN');
+                act('Deactivate when not actively debugging — it records data on every request');
                 break;
             default:
-                row('  ' . $name, '[' . $type . ']');
+                row('  ' . $name, $type_reason[$type] ?? $type);
                 break;
         }
     }
@@ -1678,6 +1785,7 @@ if ($found_perf_plugins) {
 
 // List all active plugins with version
 heading('All active plugins:');
+note('For reference — compare with sections 5 and 5b to see which plugins add the most code.');
 foreach ($active_plugins as $plugin_file) {
     $plugin_data = $all_plugins[$plugin_file] ?? null;
     $name    = $plugin_data ? $plugin_data['Name'] : $plugin_file;
@@ -1691,6 +1799,7 @@ foreach ($active_plugins as $plugin_file) {
 // platform-provided, so list them for context rather than flagging them.
 $mu_plugins = function_exists('get_mu_plugins') ? get_mu_plugins() : [];
 heading('Must-use plugins (' . count($mu_plugins) . '):');
+note('Load on every request and can\'t be switched off from the dashboard. Some are provided by the platform; check any others are still needed.');
 if ($mu_plugins) {
     foreach ($mu_plugins as $file => $data) {
         item(sprintf("    %-50s %s", substr($data['Name'] ?: $file, 0, 50), $data['Version'] ? 'v' . $data['Version'] : ''));
@@ -1700,6 +1809,7 @@ if ($mu_plugins) {
 }
 $dropins = function_exists('get_dropins') ? get_dropins() : [];
 heading('Drop-ins (' . count($dropins) . '):');
+note('Files in wp-content that replace part of WordPress — e.g. advanced-cache.php (page cache) and object-cache.php (object cache) are expected on this platform.');
 if ($dropins) {
     foreach ($dropins as $file => $data) {
         item(sprintf("    %-25s %s", $file, substr($data['Name'] ?? '', 0, 50)));
@@ -1754,6 +1864,7 @@ if ($opt_quick) {
         }
     }
     heading('WordPress.org plugin status:');
+    note('Closed = removed from the directory (often for unfixed security issues). Stale = no update in 2+ years (likely abandoned). Premium/custom plugins can\'t be checked.');
     row('  Checked', $wporg_checked . ' of ' . count($active_plugins) . " ($wporg_not_listed not on wordpress.org)");
     if ($wporg_failed) row('  Lookups failed', $wporg_failed, 'INFO');
     if ($wporg_stopped) note('Stopped after 25 seconds — remaining plugins were not checked');
@@ -1763,6 +1874,8 @@ if ($opt_quick) {
     foreach ($wporg_stale as $name => $when) {
         row('  ' . substr($name, 0, 40), "no update since $when", 'WARN');
     }
+    if ($wporg_closed) act('Replace closed plugins — check the reason on their wordpress.org page');
+    if ($wporg_stale)  act('Look for maintained alternatives to stale plugins');
     if (!$wporg_closed && !$wporg_stale && $wporg_checked) {
         good('No closed or abandoned plugins found');
     }
@@ -1800,7 +1913,7 @@ note('Callback counts show how much code is attached, not how slow it is. For ti
 // something is bypassing the cache, 100+ is heavy for every uncached request.
 heading('Database queries while WordPress loads:');
 $boot_query_status = $diag_boot_queries > 100 ? 'BAD' : ($diag_boot_queries > 30 ? 'WARN' : 'OK');
-row('Queries during boot', $diag_boot_queries, $boot_query_status);
+row('Queries during boot', $diag_boot_queries . ' (WARN >30, BAD >100)', $boot_query_status);
 if ($boot_query_status === 'OK') {
     note('Low — settings are being served from the object cache as expected.');
 } elseif ($boot_query_status === 'WARN') {
@@ -1825,10 +1938,13 @@ if (!$savequeries_on || empty($wpdb->queries)) {
     $boot_queries = array_slice($wpdb->queries, 0, $diag_boot_queries);
     $boot_db_time = array_sum(array_column($boot_queries, 1));
     row('SAVEQUERIES', 'Enabled — remember to remove it after diagnosis', 'WARN');
-    row('Database time during boot', ms($boot_db_time),
+    row('Database time during boot', ms($boot_db_time) . ' (WARN >100ms, BAD >300ms)',
         $boot_db_time > 0.3 ? 'BAD' : ($boot_db_time > 0.1 ? 'WARN' : 'OK'));
+    note('Time spent waiting on the database before any page content is built — added to every uncached request.');
+    if ($boot_db_time > 0.1) act('See the slowest queries and their sources below');
     if ($boot_queries) {
         row('Average per query', ms($boot_db_time / count($boot_queries)));
+        note('A few milliseconds or less is typical; a high average points to slow individual queries rather than too many.');
     }
 
     // Attribute every query to the plugin/theme that triggered it, and group
@@ -1955,7 +2071,6 @@ $added_callbacks = array_sum($hook_added);
 $core_callbacks  = $total_callbacks - $added_callbacks;
 
 heading('Hook callbacks:');
-row('Hooks with callbacks', count($hooks_by_count));
 row('Total hook callbacks', number_format($total_callbacks), $total_callbacks >= 5000 ? 'WARN' : 'OK');
 row('  from WordPress core/platform', number_format($core_callbacks));
 // Rough guide for code added on top of WordPress: <1,000 light,
@@ -2120,12 +2235,15 @@ foreach ($inc_by_src as $src => $info) {
     $site_bytes += $info['bytes'];
     if (str_starts_with($src, 'plugin: ')) $plugin_files += $info['files'];
 }
-row('PHP files loaded at boot', number_format($site_files) . ' (' . bytes($site_bytes) . ')',
+row('PHP files loaded at boot', number_format($site_files) . ' (' . bytes($site_bytes) . '; INFO >500, WARN >800)',
     $site_files > 800 ? 'WARN' : ($site_files > 500 ? 'INFO' : 'OK'));
 row('  …of which from plugins', number_format($plugin_files));
+note('Every uncached request loads at least this much PHP. More code = more CPU time per request, and the main reason User OPcache helps (section 13).');
+if ($site_files > 500) act('See which sources load the most below; check those plugins are all needed');
 
 uasort($inc_by_src, fn($a, $b) => $b['files'] <=> $a['files']);
 heading('Files loaded by source (top 12):');
+note('Plugins loading over 150 files [WARN] are the heaviest — not necessarily a problem if the plugin is essential, but the first to question.');
 $shown = 0;
 foreach ($inc_by_src as $src => $info) {
     if ($shown++ >= 12) break;
@@ -2141,11 +2259,14 @@ foreach ($inc_by_src as $src => $info) {
 // Memory used to boot WordPress, compared with the PHP limit (-1 = unlimited)
 $mem_limit_bytes = wp_convert_hr_to_bytes(ini_get('memory_limit'));
 $boot_mem_pct    = $mem_limit_bytes > 0 ? round($diag_boot_peak / $mem_limit_bytes * 100) : null;
-row('Peak memory at boot', bytes($diag_boot_peak) . ($boot_mem_pct !== null ? " ($boot_mem_pct% of " . ini_get('memory_limit') . ')' : ' (no PHP limit)'),
+row('Peak memory at boot', bytes($diag_boot_peak) . ($boot_mem_pct !== null ? " ($boot_mem_pct% of " . ini_get('memory_limit') . '; WARN >70%)' : ' (no PHP limit)'),
     $boot_mem_pct !== null && $boot_mem_pct > 70 ? 'WARN' : 'OK');
+note('Memory needed just to load WordPress. Pages then use more on top, so high boot usage leaves little headroom before "out of memory" errors.');
+if ($boot_mem_pct !== null && $boot_mem_pct > 70) act('Reduce plugin load, or raise WP_MEMORY_LIMIT if errors are occurring (section 1)');
 if ($diag_boot_time !== null) {
-    row('Time to boot WordPress', ms($diag_boot_time), $diag_boot_time > 1.0 ? 'WARN' : 'INFO');
-    if ($is_cli) note('Under WP-CLI this includes WP-CLI\'s own start-up time');
+    row('Time to boot WordPress', ms($diag_boot_time) . ' (WARN >1s)', $diag_boot_time > 1.0 ? 'WARN' : 'INFO');
+    note('Time before any page content is built — added to every uncached request.' . ($is_cli ? ' Under WP-CLI this includes WP-CLI\'s own start-up time.' : ''));
+    if ($diag_boot_time > 1.0) act('Run wp-profile-diag.sh to see which plugins take the time');
 }
 
 // PHP files on disk for the code this site actually runs (core + active plugins
@@ -2177,27 +2298,34 @@ if ($opt_quick) {
     $php_files_on_disk = 0;
     foreach ($scan_dirs as $d) $php_files_on_disk += $count_php($d);
     row('PHP files on disk (core + active code)', number_format($php_files_on_disk));
+    note('All PHP files that could be loaded. If OPcache has fewer slots than this, some files never stay cached.');
     $max_accel = isset($opc['directives']['opcache.max_accelerated_files']) ? (int) $opc['directives']['opcache.max_accelerated_files'] : null;
     if ($max_accel) {
         $fits = $php_files_on_disk < $max_accel;
         row('  vs opcache.max_accelerated_files', number_format($max_accel), $fits ? 'OK' : 'WARN');
-        if (!$fits) note('More PHP files than OPcache slots — some files will be recompiled on every request');
+        if (!$fits) act('More PHP files than OPcache slots — some will be recompiled on every request. Server-level setting, escalate');
     }
 }
 
 // ── Findings: PHP code footprint ─────────────────────────────
 if ($heaviest_plugin && $heaviest_plugin[1] > 150)
     add_issue('low', "Heaviest plugin by code loaded: {$heaviest_plugin[0]} ({$heaviest_plugin[1]} PHP files at boot)",
-        'Check it is needed; consider a lighter alternative or User OPcache (section 14)');
+        'Check it is needed; consider a lighter alternative or User OPcache (section 13)');
 
 // ─────────────────────────────────────────────────────────────
 // 6. CRON
 // ─────────────────────────────────────────────────────────────
 section('6. WP-CRON');
 
-row('DISABLE_WP_CRON', defined('DISABLE_WP_CRON') && DISABLE_WP_CRON ? 'Yes (using server cron)' : 'No (HTTP cron)',
-    defined('DISABLE_WP_CRON') && DISABLE_WP_CRON ? 'OK' : 'INFO');
-row('ALTERNATE_WP_CRON', defined('ALTERNATE_WP_CRON') && ALTERNATE_WP_CRON ? 'Yes' : 'No');
+$wp_cron_disabled = defined('DISABLE_WP_CRON') && DISABLE_WP_CRON;
+row('DISABLE_WP_CRON', $wp_cron_disabled ? 'Yes (using server cron)' : 'No (HTTP cron)', $wp_cron_disabled ? 'OK' : 'INFO');
+note($wp_cron_disabled
+    ? 'Scheduled jobs only run if a server-side cron calls wp-cron.php — check one is set up, or jobs will pile up (overdue figures below).'
+    : 'Scheduled jobs are started by visitor page loads, which can slow the request that triggers them and stalls when traffic is low.');
+if (!$wp_cron_disabled) act("define('DISABLE_WP_CRON', true); plus a server-side cron calling wp-cron.php every 5 minutes");
+$alt_cron = defined('ALTERNATE_WP_CRON') && ALTERNATE_WP_CRON;
+row('ALTERNATE_WP_CRON', $alt_cron ? 'Yes' : 'No', $alt_cron ? 'WARN' : 'OK');
+if ($alt_cron) act('Only needed when loopback requests fail (section 12) — it redirects visitors to run cron. Remove if loopback works');
 
 $cron_jobs  = _get_cron_array();
 $total_jobs = 0;
@@ -2253,21 +2381,26 @@ if (is_array($cron_jobs)) {
     }
 }
 row('Scheduled cron events', $total_jobs);
-row('Overdue timestamps',    $overdue, $overdue > 10 ? 'WARN' : 'OK');
+note('All scheduled jobs. The whole schedule is stored in one option (size below), so a large number — usually from duplicates or orphans listed below — makes every request heavier.');
+row('Overdue timestamps',    $overdue . ' (WARN >10)', $overdue > 10 ? 'WARN' : 'OK');
+note('Points in time whose jobs are due but haven\'t run yet. A few is normal — they run on the next cron trigger.');
+if ($overdue > 10) act('Check cron is being triggered (DISABLE_WP_CRON above) and look for a job that keeps failing');
 
 // How far behind is the oldest overdue event? A few minutes is normal; hours
 // means cron isn't running regularly (or a job keeps failing and blocking it).
 $cron_lag = $oldest_overdue !== null ? $now - $oldest_overdue : 0;
 if ($oldest_overdue !== null) {
     $lag_label = $cron_lag >= 3600 ? round($cron_lag / 3600, 1) . ' hours' : round($cron_lag / 60) . ' min';
-    row('Oldest overdue event', "$lag_label late", $cron_lag > 3600 ? 'WARN' : 'OK');
-    if ($cron_lag > 3600) note('Cron does not appear to be running regularly — check DISABLE_WP_CRON / server cron and for failing jobs');
+    row('Oldest overdue event', "$lag_label late (WARN >1 hour)", $cron_lag > 3600 ? 'WARN' : 'OK');
+    if ($cron_lag > 3600) act('Cron is not running regularly — check DISABLE_WP_CRON / server cron and for failing jobs; wp cron event run --due-now clears the backlog');
 }
 
 // The whole cron schedule is stored in ONE autoloaded option, so it's loaded on
 // every request. Duplicated or orphaned events make it grow.
 $cron_option_bytes = (int) $wpdb->get_var("SELECT LENGTH(option_value) FROM {$wpdb->options} WHERE option_name = 'cron'");
-row("'cron' option size", bytes($cron_option_bytes), $cron_option_bytes > 1048576 ? 'BAD' : ($cron_option_bytes > 204800 ? 'WARN' : 'OK'));
+row("'cron' option size", bytes($cron_option_bytes) . ' (WARN >200 KB, BAD >1 MB)', $cron_option_bytes > 1048576 ? 'BAD' : ($cron_option_bytes > 204800 ? 'WARN' : 'OK'));
+note('The entire schedule lives in this one autoloaded option, so it is read on every request.');
+if ($cron_option_bytes > 204800) act('Clear the duplicate and orphaned events listed below; look for a plugin scheduling one-off events in bulk');
 
 // Duplicated recurring events
 $cron_duplicates = []; // hook => extra copies
@@ -2280,9 +2413,11 @@ foreach ($recurring_seen as $hk => $copies) {
 if ($cron_duplicates) {
     arsort($cron_duplicates);
     heading('Recurring events scheduled more than once (duplicates):');
+    note('The same repeating job scheduled several times, so its work is done several times over. Almost always a plugin bug.');
     foreach (array_slice($cron_duplicates, 0, 10, true) as $h => $extra) {
         row('  ' . substr($h, 0, 50), "$extra extra cop" . ($extra === 1 ? 'y' : 'ies'), 'WARN');
     }
+    act('wp cron event delete <hook> removes all copies — the plugin normally re-adds one. Update the plugin if it keeps happening');
 }
 
 // Orphaned events: scheduled hooks that nothing is listening to — usually left
@@ -2298,6 +2433,7 @@ foreach (array_keys($hook_counts) as $h) {
 if ($cron_orphans) {
     arsort($cron_orphans);
     heading('Scheduled hooks with no callback registered (possibly orphaned):');
+    note('Nothing is listening for these, so they run and do nothing — usually left behind by a removed plugin. They still take up space in the cron option.');
     foreach (array_slice($cron_orphans, 0, 10, true) as $h => $n) {
         [$owner, $dirs] = attribute_name($h);
         $state = $plugin_state($dirs);
@@ -2309,10 +2445,12 @@ if ($cron_orphans) {
 // Fast-scheduling hooks
 if ($fast_hooks) {
     heading('Hooks scheduled more often than every 5 minutes:');
+    note('Each cron run loads WordPress in full, so very frequent jobs add constant background load.');
     foreach ($fast_hooks as $hook => $interval) {
         $every = $interval >= 60 ? round($interval / 60, 1) . ' min' : $interval . 's';
         warn("  $hook (every $every)");
     }
+    act('Find the owning plugin and lower the frequency in its settings, if it has one');
 }
 
 // Top hooks by scheduled instance count, excluding core
@@ -2325,6 +2463,7 @@ $plugin_cron = array_filter(
 
 if ($plugin_cron) {
     heading('Cron hook breakdown (non-core, by instance count):');
+    note('Which plugins schedule the most jobs. "once" = one-off events. More than 10 of one hook [WARN] usually means a plugin keeps adding one-off events that pile up.');
     $shown = 0;
     foreach ($plugin_cron as $hook => $count) {
         if ($shown++ >= 20) break;
@@ -2335,6 +2474,9 @@ if ($plugin_cron) {
         if ($count > 10) $flag = ' [WARN: many instances]';
         item(sprintf("    %-50s %d × %s%s",
             substr($hook, 0, 50), $count, $sched_label, $flag));
+    }
+    if (array_filter($plugin_cron, fn($c) => $c > 10)) {
+        act('For hooks with many instances, check the owning plugin\'s settings or update it; clear old ones with wp cron event delete <hook>');
     }
 } else {
     good('No non-core cron hooks found');
@@ -2385,31 +2527,44 @@ if (!$as_exists) {
     foreach ($wpdb->get_results("SELECT status, COUNT(*) AS cnt FROM `$as_table` GROUP BY status") ?: [] as $s) {
         $as_counts[$s->status] = (int) $s->cnt;
     }
-    foreach (['pending', 'in-progress', 'complete', 'failed', 'canceled'] as $st) {
+    note('Background job queue used by WooCommerce and many other plugins (emails, stock updates, syncs). It runs via WP-Cron, so it depends on cron working (section 6).');
+    // What each status means, and the threshold that triggers a warning
+    $as_status_info = [
+        'pending'     => ['waiting to run', null],
+        'in-progress' => ['running now (should be a handful)', null],
+        'complete'    => ['finished — kept for history (WARN >100,000)', 100000],
+        'failed'      => ['errored (WARN >1,000)', 1000],
+        'canceled'    => ['cancelled — kept for history', null],
+    ];
+    foreach ($as_status_info as $st => [$meaning, $limit]) {
         if (!isset($as_counts[$st])) continue;
-        $flag = '';
-        if ($st === 'failed')   $flag = $as_counts[$st] > 1000 ? 'WARN' : 'OK';
-        if ($st === 'complete') $flag = $as_counts[$st] > 100000 ? 'WARN' : 'OK';
-        row(ucfirst($st) . ' actions', number_format($as_counts[$st]), $flag);
+        $flag = $limit !== null ? ($as_counts[$st] > $limit ? 'WARN' : 'OK') : '';
+        row(ucfirst($st) . ' actions', number_format($as_counts[$st]) . " — $meaning", $flag);
+        if ($flag === 'WARN' && $st === 'failed')   act('Check the top failed hooks below and fix the cause in the owning plugin');
+        if ($flag === 'WARN' && $st === 'complete') act('History should be purged after 30 days — see "Oldest completed action" below');
     }
     // Past-due = should have run over an hour ago but hasn't
     $as_past_due = (int) $wpdb->get_var("
         SELECT COUNT(*) FROM `$as_table`
         WHERE status = 'pending' AND scheduled_date_gmt < (UTC_TIMESTAMP() - INTERVAL 1 HOUR)
     ");
-    row('Past-due pending (>1 h late)', number_format($as_past_due),
+    row('Past-due pending (>1 h late)', number_format($as_past_due) . ' (WARN >100, BAD >1,000)',
         $as_past_due > 1000 ? 'BAD' : ($as_past_due > 100 ? 'WARN' : 'OK'));
+    note('Jobs that should have run over an hour ago. A backlog delays things like order emails and adds load as it catches up.');
+    if ($as_past_due > 100) act('Check WP-Cron is running (section 6); work through the queue with wp action-scheduler run');
 
     $as_size = ($table_sizes[$as_table] ?? 0) + ($table_sizes[$as_logs_table] ?? 0);
-    row('Tables size (actions + logs)', bytes($as_size), $as_size > 104857600 ? 'WARN' : 'OK');
+    row('Tables size (actions + logs)', bytes($as_size) . ' (WARN >100 MB)', $as_size > 104857600 ? 'WARN' : 'OK');
+    if ($as_size > 104857600) act('Usually old completed/failed actions and their logs — fixing the clean-up (below) shrinks this');
 
     // Completed actions should be purged after 30 days by default. Much older
     // ones mean the clean-up isn't running (usually because cron isn't).
     $oldest_complete = $wpdb->get_var("SELECT MIN(scheduled_date_gmt) FROM `$as_table` WHERE status = 'complete'");
     if ($oldest_complete) {
         $as_oldest_complete_days = (int) floor((time() - strtotime($oldest_complete . ' UTC')) / 86400);
-        row('Oldest completed action', "$as_oldest_complete_days days old", $as_oldest_complete_days > 45 ? 'WARN' : 'OK');
-        if ($as_oldest_complete_days > 45) note('Default retention is 30 days — the clean-up task does not appear to be running');
+        row('Oldest completed action', "$as_oldest_complete_days days old (WARN >45)", $as_oldest_complete_days > 45 ? 'WARN' : 'OK');
+        note('Completed actions are normally deleted after 30 days by a clean-up task.');
+        if ($as_oldest_complete_days > 45) act('The clean-up is not running — check WP-Cron, and the action_scheduler_retention_period filter if a plugin changed it');
     }
 
     // Which hooks make up the backlog — tells you which plugin to look at
@@ -2422,6 +2577,7 @@ if (!$as_exists) {
             ") ?: [];
             if ($as_hooks) {
                 heading('Top pending/failed hooks:');
+                note('Which jobs make up the backlog or failures — the [owner] shows which plugin to look at.');
                 foreach ($as_hooks as $h) {
                     [$owner] = attribute_name($h->hook);
                     item(sprintf("    %-50s %8s %-8s [%s]", substr($h->hook, 0, 50), number_format((int) $h->cnt), $h->status, $owner));
@@ -2448,34 +2604,9 @@ if ($as_exists) {
 }
 
 // ─────────────────────────────────────────────────────────────
-// 7. ASSET & HTTP DELIVERY
+// 7. REACHABILITY & HEADERS (self HTTP check)
 // ─────────────────────────────────────────────────────────────
-section('7. ASSETS & DELIVERY');
-
-global $wp_scripts, $wp_styles;
-$script_count = isset($wp_scripts->registered) ? count($wp_scripts->registered) : 0;
-$style_count  = isset($wp_styles->registered)  ? count($wp_styles->registered)  : 0;
-row('Registered scripts', $script_count, $script_count > 100 ? 'WARN' : 'OK');
-row('Registered styles',  $style_count,  $style_count  > 80  ? 'WARN' : 'OK');
-
-// Enqueued. Under WP-CLI the front-end hook (wp_enqueue_scripts) never fires, so
-// the queue is always empty — the real counts come from the homepage HTML
-// analysis in section 8 instead.
-$enqueued_scripts = $enqueued_styles = null;
-if ($is_cli) {
-    row('Enqueued scripts/styles', 'not measurable under WP-CLI — see homepage HTML in section 8', 'INFO');
-} else {
-    $enqueued_scripts = isset($wp_scripts->queue) ? count($wp_scripts->queue) : 0;
-    $enqueued_styles  = isset($wp_styles->queue)  ? count($wp_styles->queue)  : 0;
-    row('Enqueued scripts', $enqueued_scripts, $enqueued_scripts > 20 ? 'WARN' : 'OK');
-    row('Enqueued styles',  $enqueued_styles,  $enqueued_styles  > 15 ? 'WARN' : 'OK');
-    note('Counted while running this script, not a real page view — see homepage HTML in section 8 for real counts');
-}
-
-// ─────────────────────────────────────────────────────────────
-// 8. REACHABILITY & HEADERS (self HTTP check)
-// ─────────────────────────────────────────────────────────────
-section('8. HTTP SELF-CHECK (TTFB & CACHE HEADERS)');
+section('7. HTTP SELF-CHECK (TTFB & CACHE HEADERS)');
 
 $home_url = get_home_url();
 // Append a unique query string to guarantee a cache miss (bypasses Batcache and edge cache).
@@ -2509,24 +2640,39 @@ if (is_wp_error($response)) {
     $body    = wp_remote_retrieve_body($response);
 
     row('HTTP Status',  $code, $code === 200 ? 'OK' : 'WARN');
-    row('TTFB (uncached)', ms($ttfb), $ttfb > 1.5 ? 'BAD' : ($ttfb > 0.6 ? 'WARN' : 'OK'));
+    if ($code !== 200) act('The homepage didn\'t return 200 — check for redirects, maintenance mode or errors before reading the figures below');
+    row('TTFB (uncached)', ms($ttfb) . ' (WARN >600ms, BAD >1.5s)', $ttfb > 1.5 ? 'BAD' : ($ttfb > 0.6 ? 'WARN' : 'OK'));
+    note('Time to first byte with the cache bypassed — how long WordPress takes to build the page. Logged-in users, shoppers and the first visitor after a cache expiry all wait this long.');
+    if ($ttfb > 0.6) act('Run wp-profile-diag.sh to see which plugins/hooks take the time; also check sections 2 and 5');
     row('Response size', bytes(strlen($body)));
 
     // ── Homepage HTML analysis ───────────────────────────────
     // What the browser actually has to download and run on the homepage.
     $home_html = analyse_html($body, (string) wp_parse_url($home_url, PHP_URL_HOST));
     heading('Homepage HTML (what visitors download):');
-    row('  HTML size', bytes($home_html['html_bytes']), $home_html['html_bytes'] > 512000 ? 'WARN' : 'OK');
-    row('  External scripts', $home_html['scripts'], $home_html['scripts'] > 20 ? 'WARN' : 'OK');
-    row('  Render-blocking scripts in <head>', $home_html['blocking_head_scripts'], $home_html['blocking_head_scripts'] > 5 ? 'WARN' : 'OK');
-    row('  Inline JavaScript', bytes($home_html['inline_script_bytes']), $home_html['inline_script_bytes'] > 102400 ? 'WARN' : 'OK');
-    row('  Stylesheets', $home_html['stylesheets'], $home_html['stylesheets'] > 15 ? 'WARN' : 'OK');
-    row('  Inline CSS', bytes($home_html['inline_style_bytes']), $home_html['inline_style_bytes'] > 102400 ? 'WARN' : 'OK');
-    row('  Images', $home_html['images'] . ' (' . $home_html['images_lazy'] . ' lazy-loaded, ' . $home_html['images_no_dims'] . ' missing width/height)',
+    note('Affects how fast the page appears in the browser, even when the server responds quickly from cache.');
+    row('  HTML size', bytes($home_html['html_bytes']) . ' (WARN >500 KB)', $home_html['html_bytes'] > 512000 ? 'WARN' : 'OK');
+    if ($home_html['html_bytes'] > 512000) act('Very large HTML is usually inlined data from a page builder or plugin — check the inline JS/CSS figures below');
+    row('  External scripts', $home_html['scripts'] . ' (WARN >20)', $home_html['scripts'] > 20 ? 'WARN' : 'OK');
+    if ($home_html['scripts'] > 20) act('Find plugins loading scripts on every page; unload them where unused (asset manager plugin or conditional loading)');
+    row('  Render-blocking scripts in <head>', $home_html['blocking_head_scripts'] . ' (WARN >5)', $home_html['blocking_head_scripts'] > 5 ? 'WARN' : 'OK');
+    note('Scripts in <head> without async/defer stop the browser drawing the page until they download and run.');
+    if ($home_html['blocking_head_scripts'] > 5) act('Add defer/async (most optimisation plugins can do this) — test that nothing breaks');
+    row('  Inline JavaScript', bytes($home_html['inline_script_bytes']) . ' (WARN >100 KB)', $home_html['inline_script_bytes'] > 102400 ? 'WARN' : 'OK');
+    if ($home_html['inline_script_bytes'] > 102400) act('Large inline scripts can\'t be cached by the browser — check which plugin outputs them');
+    row('  Stylesheets', $home_html['stylesheets'] . ' (WARN >15)', $home_html['stylesheets'] > 15 ? 'WARN' : 'OK');
+    if ($home_html['stylesheets'] > 15) act('Find plugins loading CSS on every page; unload where unused or combine via an optimisation plugin');
+    row('  Inline CSS', bytes($home_html['inline_style_bytes']) . ' (WARN >100 KB)', $home_html['inline_style_bytes'] > 102400 ? 'WARN' : 'OK');
+    if ($home_html['inline_style_bytes'] > 102400) act('Usually page builder or theme customiser output — check for an option to write CSS to a file instead');
+    row('  Images', $home_html['images'] . ' (' . $home_html['images_lazy'] . ' lazy-loaded, ' . $home_html['images_no_dims'] . ' missing width/height; INFO >5 missing)',
         $home_html['images_no_dims'] > 5 ? 'INFO' : 'OK');
+    note('Lazy-loading delays off-screen images; width/height stop the layout jumping as images load.');
+    if ($home_html['images_no_dims'] > 5) act('Images without dimensions cause layout shift — usually fixed in the theme or page builder');
     $tp = count($home_html['third_party_hosts']);
-    row('  Third-party domains', $tp, $tp > 10 ? 'WARN' : 'OK');
+    row('  Third-party domains', $tp . ' (WARN >10)', $tp > 10 ? 'WARN' : 'OK');
     if ($tp) note(implode(', ', array_slice($home_html['third_party_hosts'], 0, 12)) . ($tp > 12 ? ', …' : ''));
+    note('Each extra domain needs its own connection, and third-party scripts are outside the site\'s control.');
+    if ($tp > 10) act('Review whether each service is still needed; preconnect to the critical ones');
     note('For full front-end analysis (Core Web Vitals, PageSpeed) use wp-frontend-diag.sh');
     $GLOBALS['out'][] = '';
 
@@ -2543,6 +2689,7 @@ if (is_wp_error($response)) {
     ];
 
     heading('Cache & CDN headers:');
+    note('Raw headers for reference: x-nananana = Batcache (page cache), x-ac = edge cache. cache-control and vary decide whether caches may store the page.');
     foreach ($cache_headers as $h) {
         $val = $headers->offsetGet($h);
         if ($val) {
@@ -2564,6 +2711,7 @@ if (is_wp_error($response)) {
         }
     } else {
         bad('x-nananana header absent — Batcache may not be running or is bypassed');
+        act('Check Batcache is present (section 3) and for cookies set for visitors (section 7b)');
     }
 
     // Edge cache (x-ac)
@@ -2573,14 +2721,16 @@ if (is_wp_error($response)) {
             good("Edge cache HIT (x-ac: $x_ac)");
         } elseif (stripos($x_ac, 'MISS') !== false) {
             row('Edge cache MISS (x-ac)', $x_ac, 'WARN');
-            note('Not yet in edge cache — try a second request');
+            note('Not yet in edge cache — the second request below shows whether it caches');
         } elseif (stripos($x_ac, 'BYPASS') !== false) {
             bad("Edge cache BYPASS (x-ac: $x_ac) — caching is being skipped");
+            act('Usually cookies (section 7b) or cache-control headers — find which plugin sets them');
         } else {
             row('x-ac (unexpected value)', $x_ac, 'WARN');
         }
     } else {
         bad('x-ac header absent — ensure edge cache is enabled');
+        act('Enable the edge cache in the Pressable dashboard');
     }
 
     // Other Edge/CDN cache status
@@ -2592,6 +2742,7 @@ if (is_wp_error($response)) {
     if ($x_cache)    row('Edge cache (x-cache)', $x_cache, stripos($x_cache, 'HIT') !== false ? 'OK' : 'INFO');
     if ($cache_ctrl && (stripos($cache_ctrl, 'no-store') !== false || stripos($cache_ctrl, 'no-cache') !== false)) {
         warn("Cache-Control: $cache_ctrl — this prevents caching. Check if intentional.");
+        act('Find the plugin/theme sending this header (often membership, cart or security plugins) and limit it to pages that need it');
     }
 
     // Second request to check if cache kicks in
@@ -2607,12 +2758,17 @@ if (is_wp_error($response)) {
 
     if (!is_wp_error($response2)) {
         $headers2 = wp_remote_retrieve_headers($response2);
-        row('TTFB (2nd request)', ms($ttfb2), $ttfb2 > 1.0 ? 'WARN' : 'OK');
+        row('TTFB (2nd request)', ms($ttfb2) . ' (WARN >1s)', $ttfb2 > 1.0 ? 'WARN' : 'OK');
         $speedup = $ttfb > 0 ? round((($ttfb - $ttfb2) / $ttfb) * 100) : 0;
-        row('Speed improvement', "$speedup% faster on 2nd request", $speedup > 30 ? 'OK' : 'INFO');
+        row('Speed improvement', "$speedup% faster on 2nd request (OK >30%)", $speedup > 30 ? 'OK' : 'INFO');
+        note('What a typical logged-out visitor gets. A large improvement means caching works; little or none means the 2nd request was also built from scratch.');
+        if ($speedup <= 30) act('Caching isn\'t making a difference — see the Batcache/edge results below and cookies in section 7b');
 
         $age = $headers2->offsetGet('age');
-        if ($age) row('Cache Age header', $age . 's');
+        if ($age) {
+            row('Cache Age header', $age . 's');
+            note('How long the page has been in the cache.');
+        }
 
         $x_nananana2 = $headers2->offsetGet('x-nananana');
         $x_ac2       = $headers2->offsetGet('x-ac');
@@ -2647,6 +2803,7 @@ if (is_wp_error($response)) {
 // time), then two normal requests to see whether it caches.
 $template_results = []; // label => [uncached median, warm, batcache, edge, cookies]
 heading('Response times by page type:');
+note('The homepage is often the most optimised page. Other page types show whether posts, archives, shop pages or the REST API are slower to build (uncached: WARN >600ms, BAD >1.5s).');
 $targets = ['Homepage' => $home_url];
 if (!$opt_quick) {
     $latest_post = get_posts(['numberposts' => 1, 'post_type' => 'post', 'post_status' => 'publish', 'fields' => 'ids']);
@@ -2707,6 +2864,9 @@ foreach ($targets as $label => $url) {
         $status);
 }
 note("Uncached = median of $samples cache-busted request(s). Warm = second normal request.");
+if (array_filter($template_results, fn($r) => $r['uncached'] !== null && $r['uncached'] > 0.6)) {
+    act('Profile that page type: wp profile stage --url=<page URL> (wp-profile-diag.sh profiles the homepage)');
+}
 $anon_cookie_names = array_values(array_unique($anon_cookie_names));
 $slow_templates = array_filter($template_results, fn($r) => $r['uncached'] !== null && $r['uncached'] > 0.6);
 $home_uncached  = $template_results['Homepage']['uncached'] ?? ($ttfb ?? null);
@@ -2719,7 +2879,7 @@ $batcache_set   = ($x_nananana !== null && stripos($x_nananana, 'Batcache-Set') 
 $batcache_seen  = $x_nananana !== null || $x_nananana2 !== null;
 if (!$batcache_hit && !$batcache_set && !$batcache_seen && $is_batcache)
     add_issue('high', 'Batcache drop-in present but x-nananana absent — Batcache may be bypassed',
-        'Check for cookies (section 8b), DONOTCACHEPAGE or headers that bypass it');
+        'Check for cookies (section 7b), DONOTCACHEPAGE or headers that bypass it');
 elseif (!$batcache_hit && $batcache_set)
     add_issue('medium', 'Batcache SET on warm request — HIT not confirmed',
         'Re-test; check vary headers and cookies');
@@ -2740,7 +2900,7 @@ $edge_miss   = !$edge_hit && !$edge_bypass
                 || ($x_ac2 !== null && stripos($x_ac2, 'MISS') !== false));
 if ($edge_bypass)
     add_issue('high', 'Edge cache BYPASS (x-ac)',
-        'Check cookies (section 8b) and cache-control headers');
+        'Check cookies (section 7b) and cache-control headers');
 elseif ($edge_miss)
     add_issue('medium', 'Edge cache MISS on warm request (x-ac)',
         'Re-test; check cache-control/vary headers');
@@ -2772,83 +2932,23 @@ if (isset($ttfb) && $ttfb < 0.3)    add_win('Excellent TTFB (' . ms($ttfb) . ')'
 if ($template_results && !$slow_templates) add_win('All tested page types under 600ms uncached');
 
 // ─────────────────────────────────────────────────────────────
-// 8b. COOKIES
+// 7b. COOKIES
 // ─────────────────────────────────────────────────────────────
-section('8b. COOKIES');
+section('7b. COOKIES');
 
 // Part 1: cookies the SITE sets for an anonymous (logged-out) visitor. Any cookie
 // on an anonymous response usually stops Batcache and the edge cache from caching
 // that page, so this is the important check. Works in both WP-CLI and web mode.
 heading('Cookies set for anonymous visitors (from the self-check requests):');
+note('Batcache and the edge cache skip any response that sets a cookie, so even one cookie on a public page means every visit to it is built from scratch.');
 if ($anon_cookie_names) {
     foreach ($anon_cookie_names as $cn) {
         [$owner] = attribute_name($cn);
         row('  ' . $cn, "[$owner]", 'BAD');
     }
-    note('Cookies on logged-out page views usually prevent page caching — find the plugin setting them and limit it to pages that need it');
+    act('Find the plugin setting each cookie ([owner] is a best guess from the name) and limit it to pages that need it (cart, checkout, login)');
 } else {
     good('No cookies set for anonymous visitors');
-}
-
-// Part 2: cookies the browser sent with THIS request (web mode only — under
-// WP-CLI there's no browser, so there are never any). Values are never shown:
-// they can include login session tokens.
-heading('Cookies sent by your browser with this request:');
-if ($is_cli) {
-    note('Not applicable under WP-CLI (no browser)');
-} elseif (empty($_COOKIE)) {
-    good('No cookies sent with this request');
-} else {
-    $all_cookies     = $_COOKIE;
-    $wp_cookies      = [];
-    $woo_cookies     = [];
-    $other_cookies   = [];
-
-    foreach ($all_cookies as $name => $value) {
-        if (stripos($name, 'woocommerce_') === 0) {
-            $woo_cookies[$name] = $value;
-        } elseif (stripos($name, 'wp_') === 0 || stripos($name, 'wordpress_') === 0) {
-            $wp_cookies[$name] = $value;
-        } else {
-            $other_cookies[$name] = $value;
-        }
-    }
-
-    row('Total cookies present', count($all_cookies));
-    $GLOBALS['out'][] = '';
-
-    if ($wp_cookies) {
-        bad('WordPress cookies present (' . count($wp_cookies) . ') — request will bypass page cache:');
-        foreach ($wp_cookies as $name => $value) {
-            $display = '(value hidden, ' . (is_scalar($value) ? strlen((string) $value) : 0) . ' chars)'; // never print values — may be login tokens
-            row('  ' . $name, $display);
-        }
-        note('wp_/wordpress_ cookies are typically set on login. If seen on anonymous requests, a plugin may be misusing sessions.');
-        $GLOBALS['out'][] = '';
-    }
-
-    if ($woo_cookies) {
-        bad('WooCommerce cookies present (' . count($woo_cookies) . ') — request will bypass page cache:');
-        foreach ($woo_cookies as $name => $value) {
-            $display = '(value hidden, ' . (is_scalar($value) ? strlen((string) $value) : 0) . ' chars)'; // never print values — may be login tokens
-            row('  ' . $name, $display);
-        }
-        note('woocommerce_ cookies on non-cart/checkout pages suggest session handling is too broad.');
-        $GLOBALS['out'][] = '';
-    }
-
-    if ($other_cookies) {
-        row('Other cookies (' . count($other_cookies) . ')', '');
-        foreach ($other_cookies as $name => $value) {
-            $display = '(value hidden, ' . (is_scalar($value) ? strlen((string) $value) : 0) . ' chars)'; // never print values — may be login tokens
-            row('  ' . $name, $display);
-        }
-    }
-
-    if ($wp_cookies || $woo_cookies) {
-        $GLOBALS['out'][] = '';
-        warn('Cache-breaking cookies detected. If this is an anonymous/logged-out request, investigate which plugin is setting these.');
-    }
 }
 
 // ── Findings: cookies ────────────────────────────────────────
@@ -2858,7 +2958,7 @@ if ($anon_cookie_names)
 else
     add_win('No cookies set for anonymous visitors');
 
-section('9. WP-CONFIG CONSTANTS');
+section('8. WP-CONFIG CONSTANTS');
 
 $wp_config_checks = [
     'WP_CACHE'              => [true,  'Should be true for page caching'],
@@ -2870,6 +2970,7 @@ $wp_config_checks = [
     'DISABLE_WP_CRON'       => [true,  'Consider using server cron instead'],
 ];
 
+note('wp-config.php settings that affect performance, with the recommended value for a live site.');
 foreach ($wp_config_checks as $const => $info) {
     [$expected, $note_text] = $info;
     if (!defined($const)) {
@@ -2882,12 +2983,15 @@ foreach ($wp_config_checks as $const => $info) {
         row($const, $display, $status);
     }
     note($note_text);
+    if ($expected !== null && (!defined($const) ? $expected === true : constant($const) !== $expected)) {
+        act("Set define('$const', " . var_export($expected, true) . '); in wp-config.php');
+    }
 }
 
 // ─────────────────────────────────────────────────────────────
-// 10. FILESYSTEM
+// 9. FILESYSTEM
 // ─────────────────────────────────────────────────────────────
-section('10. FILESYSTEM');
+section('9. FILESYSTEM');
 
 $wp_content = WP_CONTENT_DIR;
 $upload_dir = wp_upload_dir()['basedir'] ?? null;
@@ -2903,9 +3007,11 @@ if ($upload_dir && is_dir($upload_dir)) {
     $uploads_size = $uploads_size_raw ? trim(explode("\t", $uploads_size_raw)[0]) : 'unavailable';
     row('uploads total size', $uploads_size);
 }
+note('Disk usage doesn\'t slow page views directly, but large sites take longer to back up, migrate and scan.');
 
 // Top 10 directories within wp-content by size
 heading('Top 10 directories in wp-content by size:');
+note('Look for folders that don\'t belong — backup archives, old cache folders or log folders are common space-wasters.');
 $dir_sizes_raw = shell_exec("du -hsx " . escapeshellarg($wp_content) . "/* 2>/dev/null | sort -rh | head -n 10");
 if ($dir_sizes_raw) {
     foreach (explode("\n", trim($dir_sizes_raw)) as $line) {
@@ -2924,13 +3030,9 @@ $write_paths = [
     'Uploads dir'    => $upload_dir ?? 'unknown',
 ];
 foreach ($write_paths as $label => $path) {
-    row($label . ' writable', is_writable($path) ? 'Yes' : 'No');
-}
-
-// Upload year folders (rough indicator of media library age/volume)
-if ($upload_dir && is_dir($upload_dir)) {
-    $years = glob($upload_dir . '/[0-9][0-9][0-9][0-9]', GLOB_ONLYDIR);
-    row('Upload year folders', count($years ?: []));
+    $writable = is_writable($path);
+    row($label . ' writable', $writable ? 'Yes' : 'No', $writable ? 'OK' : 'WARN');
+    if (!$writable) act('WordPress can\'t write here, so media uploads and updates will fail — check file ownership/permissions');
 }
 
 // ── Media library checks ─────────────────────────────────────
@@ -2938,7 +3040,8 @@ heading('Media library:');
 
 // Total media items
 $total_media = $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type = 'attachment'");
-row('  Total media items', $total_media, (int)$total_media > 10000 ? 'WARN' : 'OK');
+row('  Total media items', number_format((int) $total_media) . ' (WARN >10,000)', (int)$total_media > 10000 ? 'WARN' : 'OK');
+if ((int) $total_media > 10000) act('Large libraries slow the Media screen and enlarge backups — remove media that is genuinely unused (unattached ≠ unused)');
 
 // Unattached media (post_parent = 0)
 $unattached_media = $wpdb->get_var("
@@ -2947,11 +3050,12 @@ $unattached_media = $wpdb->get_var("
     AND post_status = 'inherit'
     AND post_parent = 0
 ");
-row('  Unattached media items', $unattached_media,
+row('  Unattached media items', number_format((int) $unattached_media) . ' (INFO >100, WARN >1,000)',
     (int)$unattached_media > 1000 ? 'WARN' : ((int)$unattached_media > 100 ? 'INFO' : 'OK'));
 if ((int)$unattached_media > 100) {
-    note('Unattached media is not necessarily a problem, but large counts may indicate orphaned uploads');
+    note('Media not linked to a post. Often fine (e.g. images used in widgets or page builders), but large counts can mean leftover uploads.');
 }
+if ((int)$unattached_media > 1000) act('Review with the customer before deleting — a media clean-up plugin can check where images are actually used');
 
 // Large image files on disk (>2 MB) via find — walks the whole uploads folder,
 // so it's skipped in quick mode
@@ -2961,13 +3065,16 @@ if ($opt_quick) {
     $large_files_raw = shell_exec("find " . escapeshellarg($upload_dir) . " -type f \\( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.gif' -o -iname '*.webp' \\) -size +2M 2>/dev/null | wc -l");
     $large_file_count = $large_files_raw ? (int)trim($large_files_raw) : null;
     if ($large_file_count !== null) {
-        row('  Images >2 MB on disk', $large_file_count,
+        row('  Images >2 MB on disk', $large_file_count . ' (INFO >20, WARN >50)',
             $large_file_count > 50 ? 'WARN' : ($large_file_count > 20 ? 'INFO' : 'OK'));
+        note('Images this large are slow to download wherever they are shown at full size.');
+        if ($large_file_count > 20) act('Compress them, or use an image optimisation plugin that resizes and converts to WebP');
         if ($large_file_count > 0) {
             // Show up to 5 examples, largest first
             $large_examples_raw = shell_exec("find " . escapeshellarg($upload_dir) . " -type f \\( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.gif' -o -iname '*.webp' \\) -size +2M -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -5");
             if ($large_examples_raw) {
                 heading('Largest images on disk:');
+                note('Examples — check whether any are shown on pages at this size.');
                 foreach (explode("\n", trim($large_examples_raw)) as $line) {
                     if (!$line) continue;
                     [$size_bytes, $fpath] = explode("\t", $line, 2);
@@ -2988,24 +3095,29 @@ if ($opt_quick) {
 heading('Media pipeline:');
 $image_sizes = function_exists('wp_get_registered_image_subsizes') ? wp_get_registered_image_subsizes() : [];
 $image_size_count = count($image_sizes);
-row('  Registered image sizes', $image_size_count, $image_size_count > 12 ? 'WARN' : 'OK');
+row('  Registered image sizes', $image_size_count . ' (WARN >12)', $image_size_count > 12 ? 'WARN' : 'OK');
+note('Each upload is saved once per size, so every size multiplies disk use and upload processing time.');
 if ($image_size_count > 12) {
-    note('Each upload creates ' . ($image_size_count + 1) . ' files — unused sizes from themes/plugins can be removed');
+    act('Each upload creates ' . ($image_size_count + 1) . ' files — remove sizes registered by themes/plugins that the site doesn\'t use');
 }
 if (function_exists('_wp_image_editor_choose')) {
     // Private core function, but stable for many years — tells us Imagick vs GD
     $editor = _wp_image_editor_choose();
     row('  Image editor library', $editor ? str_replace('WP_Image_Editor_', '', $editor) : 'none available', $editor ? 'OK' : 'WARN');
+    note('The library WordPress uses to resize uploads. Imagick supports more formats than GD.');
+    if (!$editor) act('WordPress can\'t resize uploads, so full-size images get served everywhere — server-level, escalate');
 }
 foreach (['image/webp' => 'WebP', 'image/avif' => 'AVIF'] as $mime => $fmt) {
     $supported = wp_image_editor_supports(['mime_type' => $mime]);
     row("  $fmt support", $supported ? 'Yes' : 'No', $supported ? 'OK' : 'INFO');
 }
+note('WebP/AVIF images are much smaller than JPEG/PNG. Support means WordPress or an optimisation plugin can create them on this server.');
 // Big-image threshold: since WP 5.3, uploads larger than 2560px are scaled down.
 // A plugin/theme returning false here disables that, keeping huge originals.
 $big_threshold = apply_filters('big_image_size_threshold', 2560, [0, 0], '', 0);
 row('  Big image threshold', $big_threshold ? $big_threshold . 'px' : 'disabled', $big_threshold ? 'OK' : 'WARN');
-if (!$big_threshold) note('Full-size originals are kept unscaled — large uploads will be served at full size');
+note('Uploads wider/taller than this are scaled down automatically, so oversized photos aren\'t served at full size.');
+if (!$big_threshold) act('Something disables this (big_image_size_threshold filter returning false) — remove it unless full-size originals are required');
 
 // ── Error log checks ─────────────────────────────────────────
 heading('Error logs:');
@@ -3014,10 +3126,11 @@ heading('Error logs:');
 $debug_log = WP_CONTENT_DIR . '/debug.log';
 if (file_exists($debug_log)) {
     $debug_size = filesize($debug_log);
-    row('  debug.log size', bytes($debug_size),
+    row('  debug.log size', bytes($debug_size) . ' (INFO >512 KB, WARN >5 MB)',
         $debug_size > 5242880 ? 'WARN' : ($debug_size > 524288 ? 'INFO' : 'OK'));
-    if ($debug_size > 5242880) {
-        note('debug.log is large — rotate or clear it, and ensure WP_DEBUG_LOG is off in production');
+    note('A growing log means PHP errors/notices are being written on requests — each one is extra work, and the errors may point to real bugs.');
+    if ($debug_size > 524288) {
+        act('Look at the most frequent errors (tail -n 200 wp-content/debug.log), fix or report them, then clear the log and turn WP_DEBUG_LOG off');
     }
 } else {
     row('  debug.log', 'not found', 'INFO');
@@ -3028,8 +3141,9 @@ if (file_exists($debug_log)) {
 $php_error_log = ini_get('error_log');
 if ($php_error_log && file_exists($php_error_log)) {
     $php_log_size = filesize($php_error_log);
-    row('  PHP error_log size', bytes($php_log_size),
+    row('  PHP error_log size', bytes($php_log_size) . ' (INFO >1 MB, WARN >10 MB)',
         $php_log_size > 10485760 ? 'WARN' : ($php_log_size > 1048576 ? 'INFO' : 'OK'));
+    if ($php_log_size > 1048576) act('Check the most frequent errors and the plugin/theme causing them, then rotate the log');
 } elseif ($php_error_log) {
     row('  PHP error_log', 'configured but not found: ' . basename($php_error_log), 'INFO');
 } else {
@@ -3055,15 +3169,17 @@ if (isset($php_log_size) && $php_log_size > 10485760)
         'Investigate the errors, then rotate/clear');
 
 // ─────────────────────────────────────────────────────────────
-// 11. WORDPRESS SITE HEALTH
+// 10. WORDPRESS SITE HEALTH
 // ─────────────────────────────────────────────────────────────
-section('11. WORDPRESS SITE HEALTH');
+section('10. WORDPRESS SITE HEALTH');
 array_pop($GLOBALS['out']); // section() adds a trailing blank; heading() adds its own, so remove one
 
 // ── Post & page counts ───────────────────────────────────────
 $post_types = get_post_types(['public' => true], 'objects');
 heading('Published content counts:');
+note('How much content the site holds. Very large custom post types (WARN >5,000) usually come from plugins storing data as posts (entries, logs, events), which grows postmeta and slows admin lists.');
 $total_published_content = 0;
+$big_cpt = false;
 foreach ($post_types as $pt) {
     $counts = wp_count_posts($pt->name);
     $published = (int)($counts->publish ?? 0);
@@ -3072,6 +3188,7 @@ foreach ($post_types as $pt) {
     $flag = ($published > 5000 && !in_array($pt->name, ['post', 'page', 'attachment']))
         ? 'WARN' : 'OK';
     row('  ' . $pt->label . ' (' . $pt->name . ')', number_format($published) . ' published', $flag);
+    if ($flag === 'WARN') $big_cpt = true;
     // Show other statuses if notable
     foreach (['draft', 'pending', 'future', 'trash'] as $status) {
         $cnt = (int)($counts->$status ?? 0);
@@ -3080,9 +3197,12 @@ foreach ($post_types as $pt) {
         }
     }
 }
+note('Draft/pending/scheduled/trash counts are shown only when over 100. Trash empties itself after 30 days by default.');
+if ($big_cpt) act('Check which plugin owns the large post type and whether it has a data retention/clean-up setting');
 
 // ── Users by role ────────────────────────────────────────────
 heading('Users by role:');
+note('Users and their metadata are queried in the admin, on login and by membership/shop plugins. Counts are approximate (users with several roles are counted more than once).');
 global $wp_roles;
 if (!isset($wp_roles)) {
     $wp_roles = new WP_Roles();
@@ -3097,12 +3217,12 @@ foreach (array_keys($wp_roles->roles) as $role) {
     ", $wpdb->prefix . 'capabilities', '%"' . $role . '"%'));
     if ((int)$count === 0) continue;
     $flag = ($role === 'subscriber' && (int)$count > 10000) ? 'WARN' : 'OK';
-    row('  ' . $role, number_format((int)$count), $flag);
+    row('  ' . $role, number_format((int)$count) . ($role === 'subscriber' ? ' (WARN >10,000)' : ''), $flag);
     $total_users += (int)$count;
 }
 row('  Total (approx)', number_format($total_users));
 if ($total_users > 10000) {
-    note('Large user bases can slow admin queries; ensure proper indexing');
+    act('Large user tables slow user searches and some plugin queries — check for spam registrations and remove inactive accounts if the customer agrees');
 }
 
 // ── Active theme details ─────────────────────────────────────
@@ -3125,14 +3245,17 @@ if ($theme_new_ver) {
     $theme_ver_display .= " (update available: $theme_new_ver)";
 }
 row('  Theme version', $theme_ver_display, $theme_new_ver ? 'WARN' : 'OK');
+if ($theme_new_ver) act('Update the theme after a backup — test on staging if it has been customised');
 
 row('  Is child theme', $parent ? 'Yes (parent: ' . $parent->get('Name') . ')' : 'No');
+note('A child theme keeps customisations safe when the parent theme is updated.');
 if ($parent) {
     $parent_ver_display = $parent->get('Version');
     if ($parent_new_ver) {
         $parent_ver_display .= " (update available: $parent_new_ver)";
     }
     row('  Parent theme version', $parent_ver_display, $parent_new_ver ? 'WARN' : 'OK');
+    if ($parent_new_ver) act('Update the parent theme after a backup');
 }
 
 // Flag known resource-heavy themes
@@ -3141,16 +3264,11 @@ $theme_name = $theme->get('Name');
 $parent_name = $parent ? $parent->get('Name') : '';
 foreach ($heavy_themes as $ht) {
     if (stripos($theme_name, $ht) !== false || stripos($parent_name, $ht) !== false) {
-        warn("  '$ht' is a known resource-heavy theme — ensure adequate caching");
+        warn("  '$ht' is a known resource-heavy theme — pages take longer to build when not cached");
+        act('Make sure pages are being cached (section 7) and time the template stage with wp-profile-diag.sh');
         break;
     }
 }
-
-// Count template/PHP files in theme
-$theme_dir = $theme->get_stylesheet_directory();
-$theme_php_files = glob($theme_dir . '/*.php');
-$theme_file_count = $theme_php_files ? count($theme_php_files) : 0;
-row('  Theme PHP files (root)', $theme_file_count);
 
 // ── Orphaned term relationships ──────────────────────────────
 $GLOBALS['out'][] = '';
@@ -3159,8 +3277,10 @@ $orphaned_terms = $wpdb->get_var("
     LEFT JOIN {$wpdb->posts} p ON p.ID = tr.object_id
     WHERE p.ID IS NULL
 ");
-row('Orphaned term relationships', $orphaned_terms,
+row('Orphaned term relationships', $orphaned_terms . ' (WARN >500)',
     (int)$orphaned_terms > 500 ? 'WARN' : ((int)$orphaned_terms > 0 ? 'INFO' : 'OK'));
+note('Category/tag links that point at posts which no longer exist — leftover data that slightly enlarges taxonomy queries.');
+if ((int) $orphaned_terms > 500) act('Remove after a backup, then wp term recount <taxonomy>');
 
 // ── Multisite-specific ───────────────────────────────────────
 if (is_multisite()) {
@@ -3172,6 +3292,8 @@ if (is_multisite()) {
     $deleted    = $wpdb->get_var("SELECT COUNT(*) FROM $blog_table WHERE deleted = '1'");
     row('  Archived sites', $archived);
     row('  Deleted sites',  $deleted);
+    note('Archived and deleted sites keep their database tables until permanently removed, so they still add to database size and backup time.');
+    if ((int) $archived + (int) $deleted > 0) act('Confirm with the customer whether these sites can be permanently deleted');
 }
 
 // ── Findings: site health ────────────────────────────────────
@@ -3198,9 +3320,9 @@ if (!defined('WP_POST_REVISIONS') || WP_POST_REVISIONS === true || (is_int(WP_PO
 if (!$theme_new_ver && !$parent_new_ver) add_win('Active theme is up to date');
 
 // ─────────────────────────────────────────────────────────────
-// 12. WOOCOMMERCE (only if WooCommerce is active)
+// 11. WOOCOMMERCE (only if WooCommerce is active)
 // ─────────────────────────────────────────────────────────────
-section('12. WOOCOMMERCE');
+section('11. WOOCOMMERCE');
 if (!class_exists('WooCommerce')) {
     note('WooCommerce not detected — section skipped');
 } else {
@@ -3213,6 +3335,7 @@ if (!class_exists('WooCommerce')) {
         $wc_ver_display .= " (update available: $wc_new_ver)";
     }
     row('WooCommerce version', $wc_ver_display, ($wc_new_ver && version_compare($wc_current_ver, $wc_new_ver, '<')) ? 'WARN' : 'OK');
+    if ($wc_new_ver && version_compare($wc_current_ver, $wc_new_ver, '<')) act('Update after a backup — test on staging first, as extensions may need updating too');
 
     // ── HPOS (High-Performance Order Storage) ───────────────
     $hpos_enabled = get_option('woocommerce_feature_hpos_enabled') === 'yes'
@@ -3221,18 +3344,20 @@ if (!class_exists('WooCommerce')) {
     $hpos_option = get_option('woocommerce_custom_orders_table_enabled', 'no');
     row('HPOS (Custom Orders Table)', $hpos_option === 'yes' ? 'Enabled' : 'Disabled (legacy post table)',
         $hpos_option === 'yes' ? 'OK' : 'INFO');
+    note('HPOS stores orders in dedicated tables instead of wp_posts/postmeta, making order queries and the Orders screen faster — matters more as order numbers grow.');
 
     // ── Product counts ───────────────────────────────────────
     $product_counts = wp_count_posts('product');
     $published_products = (int)($product_counts->publish ?? 0);
-    row('Published products', number_format($published_products),
+    row('Published products', number_format($published_products) . ' (WARN >10,000)',
         $published_products > 10000 ? 'WARN' : 'OK');
     if ($published_products > 10000) {
-        note('Large product catalogs may benefit from dedicated query optimisation and object caching');
+        act('Large catalogues make shop/category pages and product search heavy — check those page types in section 7 and consider a dedicated search service');
     }
 
     // ── Order counts by status ───────────────────────────────
     heading('Order counts by status:');
+    note('Total orders drive the HPOS recommendation. On-hold/pending orders over 100 [WARN] are often abandoned checkouts or a payment gateway problem.');
     $total_order_count = 0;
     if ($hpos_option === 'yes') {
         // HPOS: orders are in wc_orders table
@@ -3265,6 +3390,7 @@ if (!class_exists('WooCommerce')) {
             row('  ' . $status, number_format((int)$cnt), $flag);
         }
     }
+    if ($total_order_count >= 500 && $hpos_option !== 'yes') act('With this many orders, enable HPOS (WooCommerce → Settings → Advanced → Features) after syncing and testing on staging');
 
     // ── Sessions table ───────────────────────────────────────
     $GLOBALS['out'][] = '';
@@ -3274,19 +3400,20 @@ if (!class_exists('WooCommerce')) {
         $sess_count = $wpdb->get_var("SELECT COUNT(*) FROM `$sessions_table`");
         $sess_table_info = $wpdb->get_row("SHOW TABLE STATUS LIKE '$sessions_table'");
         $sess_size = $sess_table_info ? (int)$sess_table_info->Data_length + (int)$sess_table_info->Index_length : 0;
-        row('WC sessions (total)', number_format((int)$sess_count),
+        row('WC sessions (total)', number_format((int)$sess_count) . ' (WARN >10,000)',
             (int)$sess_count > 10000 ? 'WARN' : 'OK');
         row('WC sessions table size', bytes($sess_size));
+        note('One session per shopper with a basket. Very high counts usually mean sessions are created for every visitor (see cookies, section 7b) or old ones aren\'t being cleared.');
 
         // Abandoned sessions (session_expiry in the past = expired, or > 24h old)
         $abandoned = $wpdb->get_var("
             SELECT COUNT(*) FROM `$sessions_table`
             WHERE session_expiry < UNIX_TIMESTAMP()
         ");
-        row('WC expired sessions', number_format((int)$abandoned),
+        row('WC expired sessions', number_format((int)$abandoned) . ' (WARN >1,000)',
             (int)$abandoned > 1000 ? 'WARN' : ((int)$abandoned > 0 ? 'INFO' : 'OK'));
         if ((int)$abandoned > 1000) {
-            note('Expired sessions bloat the DB — run: wp wc session delete --all or use WooCommerce built-in cleanup');
+            act('Expired sessions should be removed by the woocommerce_cleanup_sessions cron job — check it is running (section 6)');
         }
     } else {
         row('WC sessions table', 'not found', 'INFO');
@@ -3304,11 +3431,13 @@ if (!class_exists('WooCommerce')) {
     }
     if ($enabled_gateways) {
         heading('Active payment gateways:');
+        note('Each gateway can load its own scripts on cart/checkout pages — disable any that aren\'t used.');
         foreach ($enabled_gateways as $gw) {
             item("    $gw");
         }
     } else {
         row('Active payment gateways', 'none detected', 'WARN');
+        act('Checkout won\'t work without one — confirm with the customer (may be expected on a catalogue-only site)');
     }
 
     // ── WooCommerce cron jobs ────────────────────────────────
@@ -3325,11 +3454,13 @@ if (!class_exists('WooCommerce')) {
             }
         }
     }
-    row('WC cron hook types', count($wc_cron_jobs));
-    row('WC overdue cron events', $overdue_wc_cron, $overdue_wc_cron > 5 ? 'WARN' : 'OK');
+    row('WC overdue cron events', $overdue_wc_cron . ' (WARN >5)', $overdue_wc_cron > 5 ? 'WARN' : 'OK');
+    note('WooCommerce relies on cron for clean-up, emails and scheduled sales.');
+    if ($overdue_wc_cron > 5) act('Cron is falling behind — see section 6');
     if ($wc_cron_jobs) {
         arsort($wc_cron_jobs);
-        heading('WooCommerce cron hooks:');
+        heading('WooCommerce cron hooks (' . count($wc_cron_jobs) . ' types):');
+        note('Many instances of one hook usually means it is being scheduled repeatedly — see the duplicates list in section 6.');
         foreach (array_slice($wc_cron_jobs, 0, 15, true) as $hook => $count) {
             item(sprintf("    %-55s %d instance(s)", substr($hook, 0, 55), $count));
         }
@@ -3353,9 +3484,9 @@ if (class_exists('WooCommerce')) {
 }
 
 // ─────────────────────────────────────────────────────────────
-// 13. OUTBOUND HTTP HEALTH
+// 12. OUTBOUND HTTP HEALTH
 // ─────────────────────────────────────────────────────────────
-section('13. OUTBOUND HTTP');
+section('12. OUTBOUND HTTP');
 
 // Check common endpoints WP uses
 $endpoints = [
@@ -3363,13 +3494,19 @@ $endpoints = [
     'downloads.wordpress.org' => 'https://downloads.wordpress.org/',
 ];
 
+note('Can the server reach WordPress.org? Needed for updates and update checks — when it can\'t, admin pages that check for updates can hang until the request times out.');
+$outbound_failed = false;
 foreach ($endpoints as $label => $url) {
     $t = microtime(true);
     $r = wp_remote_head($url, ['timeout' => 5, 'sslverify' => false]);
     $elapsed = microtime(true) - $t;
     $code = is_wp_error($r) ? $r->get_error_message() : wp_remote_retrieve_response_code($r);
-    row($label, "$code in " . ms($elapsed), is_int($code) && $code < 400 ? 'OK' : 'WARN');
+    $ok   = is_int($code) && $code < 400;
+    // Slow (over 2s) is also worth knowing: the admin waits for these calls
+    row($label, "$code in " . ms($elapsed) . ' (WARN on error or >2s)', $ok && $elapsed <= 2 ? 'OK' : 'WARN');
+    if (!$ok || $elapsed > 2) $outbound_failed = true;
 }
+if ($outbound_failed) act('Check whether a firewall/security plugin blocks outbound requests (WP_HTTP_BLOCK_EXTERNAL); otherwise re-test and escalate if it persists');
 
 // Check if site can do loopback
 $loopback = wp_remote_get(admin_url('admin-ajax.php'), [
@@ -3380,17 +3517,19 @@ $loopback = wp_remote_get(admin_url('admin-ajax.php'), [
 $lb_ok = !is_wp_error($loopback) && wp_remote_retrieve_response_code($loopback) < 500;
 row('Loopback (admin-ajax)', $lb_ok ? 'OK' : (is_wp_error($loopback) ? $loopback->get_error_message() : 'Failed'),
     $lb_ok ? 'OK' : 'WARN');
+note('The site calling itself. WP-Cron, Site Health, the theme/plugin editor and some background tasks rely on it.');
+if (!$lb_ok) act('Check for security plugins, basic auth or redirects blocking requests from the server to itself');
 
 
 // ─────────────────────────────────────────────────────────────
-// 14. USER OPCACHE ASSESSMENT
+// 13. USER OPCACHE ASSESSMENT
 // ─────────────────────────────────────────────────────────────
 // User OPcache keeps the site's compiled PHP code in memory so it doesn't have
 // to be recompiled on every uncached request. It helps most on sites that load
 // a lot of PHP code. It is currently only available on Premium sites.
 // This script does NOT check whether it's already enabled — it only looks for
 // signs that the site would benefit, and reminds you to verify first.
-section('14. USER OPCACHE ASSESSMENT');
+section('13. USER OPCACHE ASSESSMENT');
 
 $opc_signals = []; // human-readable reasons the site would benefit
 if ($site_files >= 600)               $opc_signals[] = number_format($site_files) . ' PHP files loaded at boot';
@@ -3404,6 +3543,7 @@ if ($total_callbacks >= 5000)         $opc_signals[] = number_format($total_call
 $user_opcache_recommended = count($opc_signals) >= 2 || $site_files >= 1000;
 $user_opcache_strength    = count($opc_signals) >= 3 ? 'strong' : 'moderate';
 
+note('User OPcache keeps the site\'s compiled PHP in memory between requests. It helps most on sites that load a lot of code. Recommended with 2+ of: 600+ PHP files at boot, 30+ plugins, a page builder, WooCommerce, uncached homepage ≥600ms, 5,000+ hook callbacks — or 1,000+ files on its own.');
 if ($user_opcache_recommended) {
     row('User OPcache', "worth considering ($user_opcache_strength case)", 'WARN');
     foreach ($opc_signals as $s) note($s);
@@ -3414,7 +3554,7 @@ if ($user_opcache_recommended) {
 }
 note('User OPcache is currently only available on Premium sites.');
 if ($user_opcache_recommended) {
-    note('This script does not check whether User OPcache is enabled — verify that it isn\'t already on before recommending it.');
+    act('Verify User OPcache isn\'t already on (this script doesn\'t check), then recommend it if the site is Premium');
 }
 
 // ── Findings: User OPcache ───────────────────────────────────

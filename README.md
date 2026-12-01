@@ -68,9 +68,8 @@ wp eval-file wp-perf-diag.php json
 | **PHP Code Footprint** | PHP files loaded at boot (per plugin), peak boot memory vs limit, boot time, PHP files on disk vs `opcache.max_accelerated_files` |
 | **WP-Cron** | Overdue events and how late, `cron` option size, duplicated recurring events, orphaned hooks with no callback, per-hook breakdown |
 | **Action Scheduler** | Actions by status, past-due backlog, table size, retention clean-up, top pending/failed hooks |
-| **Assets** | Registered scripts/styles (enqueued counts in web mode only — see homepage HTML) |
 | **HTTP Self-Check** | Homepage TTFB and cache headers, homepage HTML analysis (scripts, render-blocking, inline JS/CSS, images, third-party domains), median uncached/warm response times for post, page, archive, shop/product and REST API |
-| **Cookies** | Cookies set for anonymous visitors (cache-breaking), plus browser cookies in web mode (names only, values hidden) |
+| **Cookies** | Cookies set for anonymous visitors (these stop pages being cached) |
 | **wp-config constants** | Audits key performance/debug constants with expected values |
 | **Filesystem** | Sizes, writability, media library, large images, image sizes, WebP/AVIF support, image library, big-image threshold, error logs |
 | **WooCommerce** | Version, HPOS, products, orders, sessions, gateways, WC cron |
@@ -192,6 +191,8 @@ Composer and the profile command are installed to `~/.config` — no system-wide
 - `[WARN]` — worth investigating
 - `[BAD]` — likely a real problem
 - `[INFO]` — informational, no action needed
+
+Every figure comes with an explanation: groups and lists start with a `↳` line saying what they show and why it matters, rated figures show their thresholds inline (e.g. `(WARN >500)`), and anything not OK has a `→` line with the recommended next step.
 
 **Colours in `wp-frontend-diag.sh` and `wp-profile-diag.sh`:**
 - Green `✓` — good
