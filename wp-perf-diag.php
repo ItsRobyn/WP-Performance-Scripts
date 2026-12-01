@@ -13,7 +13,7 @@
 
 // ── Bootstrap ────────────────────────────────────────────────
 define('WP_PERF_DIAG_START', microtime(true));
-define('WP_PERF_DIAG_VERSION', '1.1.1');
+define('WP_PERF_DIAG_VERSION', '1.1.2');
 
 // WP_CLI may not be defined yet when using `wp eval-file`; check SAPI first
 $is_cli = (php_sapi_name() === 'cli');
@@ -672,7 +672,23 @@ if ($wp_latest_ver) {
 } else {
     row('WordPress Version', $wp_current_ver . ' (could not check latest)', 'INFO');
 }
-row('WP Multisite',       is_multisite() ? 'Yes' : 'No');
+// ── Multisite flag ───────────────────────────────────────────
+// On a multisite network most of this report (database, cron, cookies, page
+// checks, etc.) covers ONE site only — whichever site the script ran against.
+// Make that obvious up front so nobody assumes it covers the whole network.
+if (is_multisite()) {
+    $ms_site_total = (int) get_sites(['count' => true]);
+    $ms_type       = is_subdomain_install() ? 'subdomain' : 'subdirectory';
+    row('WP Multisite', "YES — $ms_site_total sites ($ms_type network)", 'WARN');
+    row('  Site being checked', sprintf('blog ID %d, %s (%s)',
+        get_current_blog_id(), home_url(), is_main_site() ? 'main site' : 'subsite'), 'INFO');
+    warn('MULTISITE: most checks below cover this one site only. Network-wide autoload sizes are in section 2.');
+    note($is_cli
+        ? 'To check a specific subsite: wp --url=sub.example.com eval-file wp-perf-diag.php'
+        : 'To check a specific subsite, upload and run the script via that subsite\'s URL.');
+} else {
+    row('WP Multisite', 'No');
+}
 row('WP Debug',           defined('WP_DEBUG') && WP_DEBUG ? 'ON' : 'off', defined('WP_DEBUG') && WP_DEBUG ? 'WARN' : 'OK');
 row('WP Debug Log',       defined('WP_DEBUG_LOG') && WP_DEBUG_LOG ? 'ON' : 'off');
 row('Script Debug',       defined('SCRIPT_DEBUG') && SCRIPT_DEBUG ? 'ON' : 'off');
@@ -853,6 +869,79 @@ if ($autoload_kb > 100) {
 }
 $top_autoload_owner = array_key_first($autoload_by_owner);
 
+// ── Multisite: autoload size for every site in the network ────
+// Each site in a network has its own options table (wp_options for the main
+// site, wp_2_options, wp_3_options, … for subsites) and its own 'alloptions'
+// cache item — so each has its own Memcached 1 MB limit. The checks above only
+// cover the site being checked; this lists every site so a heavy subsite isn't
+// missed. Same thresholds as above: over 200 KB WARN, over 800 KB BAD.
+$ms_autoload      = []; // label => bytes, for every site checked
+$ms_autoload_bad  = []; // labels of sites over 800 KB
+$ms_autoload_warn = []; // labels of sites over 200 KB (and not over 800 KB)
+if (is_multisite()) {
+    heading('Autoloaded options across the network:');
+    if ($opt_quick) {
+        note('Skipped in quick mode.');
+    } else {
+        $ms_cap = 500; // one small query per site — cap it on very large networks
+
+        // Find which options tables actually exist, so a site whose tables were
+        // removed (e.g. a deleted site) is skipped rather than causing an error.
+        $existing_options_tables = array_flip($wpdb->get_col($wpdb->prepare(
+            'SHOW TABLES LIKE %s', $wpdb->esc_like($wpdb->base_prefix) . '%options'
+        )) ?: []);
+
+        $ms_missing = 0;
+        foreach (get_sites(['number' => $ms_cap, 'orderby' => 'id']) as $ms_site) {
+            $table = $wpdb->get_blog_prefix($ms_site->blog_id) . 'options';
+            if (!isset($existing_options_tables[$table])) { $ms_missing++; continue; }
+
+            // $table comes from WordPress's own prefix + a numeric ID, and
+            // $autoload_in is built from escaped values above, so this is safe.
+            $bytes = (int) $wpdb->get_var(
+                "SELECT COALESCE(SUM(LENGTH(option_value)), 0) FROM `$table` WHERE autoload IN ($autoload_in)"
+            );
+
+            // Label: domain + path, plus status markers that explain odd results
+            $label = $ms_site->domain . $ms_site->path;
+            $flags = [];
+            if ((int) $ms_site->blog_id === get_current_blog_id()) $flags[] = 'this site';
+            if ($ms_site->archived)                                   $flags[] = 'archived';
+            if ($ms_site->deleted)                                    $flags[] = 'deleted';
+            if ($ms_site->spam)                                       $flags[] = 'spam';
+            if ($flags) $label .= ' (' . implode(', ', $flags) . ')';
+
+            $ms_autoload[$label] = $bytes;
+            // The site being checked is already covered by the checks above (and
+            // the summary), so only count OTHER sites here to avoid reporting it twice.
+            if ((int) $ms_site->blog_id === get_current_blog_id()) continue;
+            if ($bytes > 800 * 1024)      $ms_autoload_bad[]  = $label;
+            elseif ($bytes > 200 * 1024)  $ms_autoload_warn[] = $label;
+        }
+        arsort($ms_autoload);
+
+        row('Sites checked', count($ms_autoload) . ' of ' . ($ms_site_total ?? count($ms_autoload))
+            . ($ms_missing ? " ($ms_missing skipped — options table missing)" : ''));
+        row('Other sites over 800 KB', count($ms_autoload_bad),  $ms_autoload_bad  ? 'BAD'  : 'OK');
+        row('Other sites over 200 KB', count($ms_autoload_warn), $ms_autoload_warn ? 'WARN' : 'OK');
+        if (($ms_site_total ?? 0) > $ms_cap) {
+            note("Only the first $ms_cap sites (by ID) were checked.");
+        }
+
+        heading('Autoloaded size by site (largest 15):');
+        foreach (array_slice($ms_autoload, 0, 15, true) as $label => $bytes) {
+            $status = $bytes > 800 * 1024 ? ' [BAD]' : ($bytes > 200 * 1024 ? ' [WARN]' : '');
+            item(sprintf('    %10s  %s%s', bytes($bytes), $label, $status));
+        }
+        note('Each site has its own Memcached 1 MB limit for autoloaded options. Sizes are raw data — the cached copy is slightly larger.');
+        if ($ms_autoload_bad || $ms_autoload_warn) {
+            note($is_cli
+                ? 'For a full breakdown of a heavy subsite: wp --url=<subsite> eval-file wp-perf-diag.php'
+                : 'For a full breakdown of a heavy subsite, run the script via that subsite\'s URL.');
+        }
+    }
+}
+
 // Transients count. esc_like() is used because '_' is a single-character
 // wildcard in SQL LIKE patterns.
 $like_t   = $wpdb->esc_like('_transient_') . '%';
@@ -873,16 +962,42 @@ $expired_regular = (int) $wpdb->get_var($wpdb->prepare("
     AND o.option_name NOT LIKE %s
     AND ot.option_value < UNIX_TIMESTAMP()
 ", $like_t, $like_tt));
-$expired_site = (int) $wpdb->get_var($wpdb->prepare("
-    SELECT COUNT(*) FROM {$wpdb->options} o
-    INNER JOIN {$wpdb->options} ot ON ot.option_name = CONCAT('_site_transient_timeout_', SUBSTRING(o.option_name, 17))
-    WHERE o.option_name LIKE %s
-    AND o.option_name NOT LIKE %s
-    AND ot.option_value < UNIX_TIMESTAMP()
-", $like_st, $like_stt));
+if (is_multisite()) {
+    // On multisite, site transients ("_site_transient_*") are stored network-wide
+    // in wp_sitemeta (meta_key / meta_value), not in each site's options table.
+    // Only this network's rows are counted (site_id = current network ID).
+    $network_id = get_current_network_id();
+    $site_transient_count = (int) $wpdb->get_var($wpdb->prepare("
+        SELECT COUNT(*) FROM {$wpdb->sitemeta}
+        WHERE site_id = %d AND meta_key LIKE %s AND meta_key NOT LIKE %s
+    ", $network_id, $like_st, $like_stt));
+    $expired_site = (int) $wpdb->get_var($wpdb->prepare("
+        SELECT COUNT(*) FROM {$wpdb->sitemeta} o
+        INNER JOIN {$wpdb->sitemeta} ot
+            ON ot.site_id = o.site_id
+           AND ot.meta_key = CONCAT('_site_transient_timeout_', SUBSTRING(o.meta_key, 17))
+        WHERE o.site_id = %d
+        AND o.meta_key LIKE %s
+        AND o.meta_key NOT LIKE %s
+        AND ot.meta_value < UNIX_TIMESTAMP()
+    ", $network_id, $like_st, $like_stt));
+    $transient_count = (int) $transient_count + $site_transient_count;
+} else {
+    // Single site: site transients live in the options table alongside the rest
+    $expired_site = (int) $wpdb->get_var($wpdb->prepare("
+        SELECT COUNT(*) FROM {$wpdb->options} o
+        INNER JOIN {$wpdb->options} ot ON ot.option_name = CONCAT('_site_transient_timeout_', SUBSTRING(o.option_name, 17))
+        WHERE o.option_name LIKE %s
+        AND o.option_name NOT LIKE %s
+        AND ot.option_value < UNIX_TIMESTAMP()
+    ", $like_st, $like_stt));
+}
 $expired_transients = $expired_regular + $expired_site;
 row('Transients (DB)',      $transient_count,    (int)$transient_count > 1000 ? 'WARN' : 'OK');
 row('Expired transients',  $expired_transients, (int)$expired_transients > 100 ? 'WARN' : 'OK');
+if (is_multisite()) {
+    note("Includes network-wide site transients (wp_sitemeta): $site_transient_count total, $expired_site expired.");
+}
 
 // Post revisions
 $revision_count = $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type = 'revision'");
@@ -3034,11 +3149,20 @@ if ($autoload_kb > 200)
     add_issue($autoload_kb > 800 ? 'high' : 'medium',
         "Autoloaded options are large ({$autoload_kb} KB)" . ($top_autoload_owner ? " — largest source: $top_autoload_owner" : '') . ' — see breakdown in section 2',
         "Your site loads {$autoload_kb} KB of settings on every page view" . ($top_autoload_owner ? ", much of it from $top_autoload_owner" : '') . '. Reducing this — often by clearing out data left by old plugins — speeds up every request.');
+// Multisite: other sites in the network with large autoloaded options
+if ($ms_autoload_bad)
+    add_issue('high', count($ms_autoload_bad) . ' site(s) in the network have over 800 KB of autoloaded options: '
+        . implode(', ', array_slice($ms_autoload_bad, 0, 5)) . ' — see network table in section 2',
+        'Some sites in your network load a very large amount of settings on every page view, close to or over the limit our object cache can store. Those sites will be slower until the data is reduced — often by clearing out settings left behind by old plugins.');
+if ($ms_autoload_warn)
+    add_issue('medium', count($ms_autoload_warn) . ' site(s) in the network have over 200 KB of autoloaded options: '
+        . implode(', ', array_slice($ms_autoload_warn, 0, 5)));
 if ($huge_autoloads)
     add_issue('medium', count($huge_autoloads) . ' individual autoloaded option(s) over 100 KB: '
         . implode(', ', array_map(fn($r) => $r->option_name, array_slice($huge_autoloads, 0, 5))));
 if ((int)$expired_transients > 100)
-    add_issue('low', "Many expired transients ({$expired_transients}) — run WP-CLI: wp transient delete --expired");
+    add_issue('low', "Many expired transients ({$expired_transients}) — run WP-CLI: wp transient delete --expired"
+        . (is_multisite() && $expired_site > 0 ? ' (and add --network for the network-wide site transients)' : ''));
 if ((int)$revision_count > 500)
     add_issue('low', "High revision count ({$revision_count}) — set WP_POST_REVISIONS in wp-config.php",
         'Your database is storing ' . number_format((int) $revision_count) . ' old copies of posts and pages. Limiting how many revisions are kept will keep the database lean.');

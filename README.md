@@ -33,6 +33,14 @@ https://example.com/wp-perf-diag.php?secret=pressable-diag
 ```
 Change the default secret by setting the env var `WP_DIAG_SECRET`. In web mode the report is **not** saved to disk (the web root is public) — copy it from the browser.
 
+### Multisite
+
+On a multisite network most checks cover **one site** — the main site by default. To check a subsite:
+```bash
+wp --url=sub.example.com eval-file wp-perf-diag.php
+```
+The database section also lists the autoloaded options size of every site in the network, so heavy subsites can be spotted from a single run.
+
 ### Options
 
 Add plain words after the filename under WP-CLI (WP-CLI rejects unknown `--flags` for `eval-file`), or `&quick=1` etc. in web mode:
@@ -52,8 +60,8 @@ wp eval-file wp-perf-diag.php json
 
 | Section | Details |
 |---|---|
-| **Environment** | PHP/WP versions, memory limits, debug flags, active theme. Web mode only: PHP OPcache memory, wasted memory, hit rate, restarts, interned strings, key `opcache.*` settings |
-| **Database** | Table sizes, autoloaded options (WP 6.6+ aware) with breakdown by plugin, transients (incl. site transients), revisions, spam, fragmentation, indexes, orphaned meta, largest postmeta keys by plugin, MyISAM tables, mixed character sets, tables from inactive/removed plugins, large log tables |
+| **Environment** | PHP/WP versions, memory limits, debug flags, active theme. Multisite flag: number of sites, network type and which site is being checked. Web mode only: PHP OPcache memory, wasted memory, hit rate, restarts, interned strings, key `opcache.*` settings |
+| **Database** | Table sizes, autoloaded options (WP 6.6+ aware) with breakdown by plugin, transients (incl. site transients), revisions, spam, fragmentation, indexes, orphaned meta, largest postmeta keys by plugin, MyISAM tables, mixed character sets, tables from inactive/removed plugins, large log tables. Multisite: autoload size for every site in the network (skipped in `quick` mode, max 500 sites), and network-wide site transients in `wp_sitemeta` |
 | **Object Cache** | Cache backend, Batcache config, round-trip test, `alloptions` size vs the Memcached 1 MB item limit, hit rate, Memcached server stats (hit rate, memory, evictions) |
 | **Plugins** | Counts, updates, disallowed/notable plugins, all active plugins, must-use plugins, drop-ins, plugins closed on wordpress.org or not updated in 2+ years |
 | **WP Queries & Hooks** | Database queries while WordPress loads (excludes the script's own queries), with a plain-English verdict. With SAVEQUERIES: boot DB time, queries by plugin, slowest queries with the plugin that ran them, repeated (N+1) queries. Hook callbacks: core vs added by plugins/theme, share by source, hooks that run on every page view (incl. "many times per page" hooks like `gettext`) with top contributors, and situational hooks (admin/REST/save) |
