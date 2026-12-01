@@ -13,7 +13,7 @@
 
 // ── Bootstrap ────────────────────────────────────────────────
 define('WP_PERF_DIAG_START', microtime(true));
-define('WP_PERF_DIAG_VERSION', '1.1.2');
+define('WP_PERF_DIAG_VERSION', '1.1.3');
 
 // WP_CLI may not be defined yet when using `wp eval-file`; check SAPI first
 $is_cli = (php_sapi_name() === 'cli');
@@ -112,8 +112,30 @@ function record(array $entry): void {
     $GLOBALS['data']['sections'][$GLOBALS['cur_section']][] = $entry;
 }
 
+// Impact order used when listing findings (highest first)
+const IMPACT_RANK = ['high' => 0, 'medium' => 1, 'low' => 2, 'ok' => 3];
+
+// Print the "Findings & recommendations" block for the section that is ending,
+// then clear it. Called automatically by section() when the next section starts.
+function flush_findings(): void {
+    $items = $GLOBALS['sec_findings'] ?? [];
+    $GLOBALS['sec_findings'] = [];
+    if (!$items) return; // nothing found in this section — print nothing
+    usort($items, fn($a, $b) => IMPACT_RANK[$a['impact']] <=> IMPACT_RANK[$b['impact']]);
+    heading('Findings & recommendations:');
+    foreach ($items as $f) {
+        if ($f['impact'] === 'ok') {
+            good($f['text']);
+            continue;
+        }
+        warn('[' . strtoupper($f['impact']) . '] ' . $f['text']);
+        if ($f['action'] !== '') item('      → ' . $f['action']);
+    }
+}
+
 function section(string $title): void {
     $is_cli = $GLOBALS['is_cli'];
+    flush_findings(); // close off the previous section's findings first
     $GLOBALS['cur_section'] = $title;
     $GLOBALS['data']['sections'][$title] = [];
     $bar = str_repeat('─', 60);
@@ -509,17 +531,32 @@ function analyse_html(string $html, string $site_host): array {
     return $res;
 }
 
-// ── Issue / win collectors (used by the summary) ─────────────
-// impact: 'high' | 'medium' | 'low' — the summary is sorted by this.
-// $customer: plain-English wording that can be pasted to a customer. Leave
-// empty for internal-only items.
-$GLOBALS['issues'] = [];
-$GLOBALS['wins']   = [];
-function add_issue(string $impact, string $text, string $customer = ''): void {
-    $GLOBALS['issues'][] = ['impact' => $impact, 'text' => $text, 'customer' => $customer];
+// ── Issue / win collectors ───────────────────────────────────
+// Each section adds its findings near its end with add_issue()/add_win().
+// They're printed as a "Findings & recommendations" block when the section
+// ends (see flush_findings()), and again — all together, ranked by impact —
+// in the summary at the end of the report.
+//   high   — directly hurts speed for visitors or risks the site's health
+//   medium — noticeable overhead or a growing problem
+//   low    — housekeeping / good practice
+$GLOBALS['issues']       = []; // every finding, for the summary at the end
+$GLOBALS['wins']         = []; // every positive, for the summary at the end
+$GLOBALS['sec_findings'] = []; // findings/positives for the CURRENT section only
+
+// Record a finding against the current section.
+//   $impact: 'high' | 'medium' | 'low'
+//   $text:   what was found (internal/technical wording)
+//   $action: what to do about it (optional)
+function add_issue(string $impact, string $text, string $action = ''): void {
+    $finding = ['impact' => $impact, 'text' => $text, 'action' => $action, 'section' => $GLOBALS['cur_section']];
+    $GLOBALS['issues'][]       = $finding;
+    $GLOBALS['sec_findings'][] = $finding;
 }
+// Record a positive against the current section.
 function add_win(string $text): void {
-    $GLOBALS['wins'][] = $text;
+    $win = ['impact' => 'ok', 'text' => $text, 'action' => '', 'section' => $GLOBALS['cur_section']];
+    $GLOBALS['wins'][]         = $win;
+    $GLOBALS['sec_findings'][] = $win;
 }
 
 // ── Header box ───────────────────────────────────────────────
@@ -761,6 +798,27 @@ if (!$is_cli && isset($_SERVER['SERVER_SOFTWARE'])) {
 row('Site URL',        get_site_url());
 row('Home URL',        get_home_url());
 row('Active Theme',    wp_get_theme()->get('Name') . ' v' . wp_get_theme()->get('Version'));
+
+// ── Findings: environment ────────────────────────────────────
+if (isset($php_minimum) && $php_minimum && version_compare(PHP_VERSION, $php_minimum, '<'))
+    add_issue('high', 'PHP ' . PHP_VERSION . " is below the WordPress minimum ($php_minimum)",
+        'Upgrade PHP urgently — test on staging first');
+elseif (isset($php_recommended) && $php_recommended && version_compare(PHP_VERSION, $php_recommended, '<'))
+    add_issue('medium', 'PHP ' . PHP_VERSION . " is below the WordPress recommended version ($php_recommended)",
+        'Upgrade PHP — test on staging first');
+if (isset($wp_latest_ver) && $wp_latest_ver && version_compare($wp_current_ver, $wp_latest_ver, '<'))
+    add_issue('medium', "WordPress outdated ($wp_current_ver → $wp_latest_ver)",
+        'Update core after a backup');
+if (defined('WP_DEBUG') && WP_DEBUG)
+    add_issue('medium', 'WP_DEBUG is ON in production',
+        "define('WP_DEBUG', false); in wp-config.php");
+if ($opcache_stats && (($oom_restarts ?? 0) + ($hash_restarts ?? 0)) > 0)
+    add_issue('medium', "PHP OPcache has restarted (OOM: $oom_restarts, hash: $hash_restarts) — out of memory or key slots",
+        'Server-level OPcache sizing — escalate if restarts keep increasing');
+if (isset($php_recommended) && $php_recommended && !version_compare(PHP_VERSION, $php_recommended, '<'))
+    add_win('PHP ' . PHP_VERSION . ' meets the WordPress recommended version');
+if (isset($wp_latest_ver) && $wp_latest_ver && !version_compare($wp_current_ver, $wp_latest_ver, '<'))
+    add_win('WordPress is up to date (' . $wp_current_ver . ')');
 
 // ─────────────────────────────────────────────────────────────
 // 2. DATABASE
@@ -1221,6 +1279,67 @@ if ($heavy_ok($wpdb->postmeta)) {
     row('postmeta by meta key', $heavy_skip_reason($wpdb->postmeta), 'INFO');
 }
 
+// ── Findings: database ───────────────────────────────────────
+if ($autoload_kb > 200)
+    add_issue($autoload_kb > 800 ? 'high' : 'medium',
+        "Autoloaded options {$autoload_kb} KB (>200 KB)" . ($top_autoload_owner ? " — largest source: $top_autoload_owner" : ''),
+        'Remove options left by removed plugins; set large non-essential options to not autoload (wp option set-autoload <name> off)');
+if ($ms_autoload_bad)
+    add_issue('high', count($ms_autoload_bad) . ' other network site(s) over 800 KB autoloaded: ' . implode(', ', array_slice($ms_autoload_bad, 0, 5)),
+        'Run against each with wp --url=<subsite> eval-file wp-perf-diag.php for its breakdown');
+if ($ms_autoload_warn)
+    add_issue('medium', count($ms_autoload_warn) . ' other network site(s) over 200 KB autoloaded: ' . implode(', ', array_slice($ms_autoload_warn, 0, 5)),
+        'Run against each with wp --url=<subsite> eval-file wp-perf-diag.php for its breakdown');
+if ($huge_autoloads)
+    add_issue('medium', count($huge_autoloads) . ' autoloaded option(s) over 100 KB: '
+        . implode(', ', array_map(fn($r) => $r->option_name, array_slice($huge_autoloads, 0, 5))),
+        'Check what each stores; if not needed on every request: wp option set-autoload <name> off');
+if ((int) $expired_transients > 100)
+    add_issue('low', "Expired transients: {$expired_transients}",
+        'wp transient delete --expired' . (is_multisite() && $expired_site > 0 ? ' (plus --network for site transients)' : ''));
+if ((int) $revision_count > 500)
+    add_issue('low', 'Post revisions: ' . number_format((int) $revision_count),
+        "define('WP_POST_REVISIONS', 5); in wp-config.php, then prune old revisions after a backup");
+if ((int) $spam_comments > 500)
+    add_issue('low', 'Spam comments: ' . number_format((int) $spam_comments),
+        'Empty spam (Comments → Spam)');
+if ($postmeta_by_owner && $top_postmeta_owner && reset($postmeta_by_owner) > 104857600)
+    add_issue('medium', "$top_postmeta_owner accounts for " . bytes(reset($postmeta_by_owner)) . ' of postmeta',
+        "Check $top_postmeta_owner settings for data clean-up/retention options");
+if (isset($orphaned_postmeta) && (int) $orphaned_postmeta > 1000)
+    add_issue('low', "Orphaned postmeta: {$orphaned_postmeta} rows",
+        'Safe to remove after a backup');
+if (isset($orphaned_usermeta) && (int) $orphaned_usermeta > 500)
+    add_issue('low', "Orphaned usermeta: {$orphaned_usermeta} rows — possible plugin clean-up issue",
+        'Remove after a backup');
+if (isset($fragmented) && count($fragmented) > 0)
+    add_issue('low', count($fragmented) . ' fragmented table(s)',
+        'OPTIMIZE TABLE on the listed tables, off-peak');
+if (isset($index_issues) && $index_issues > 0)
+    add_issue('medium', "$index_issues missing core table index(es)",
+        'Re-create the missing indexes listed above (after a backup)');
+if ($myisam_tables)
+    add_issue('medium', count($myisam_tables) . ' MyISAM table(s) — table-level locking on writes',
+        'ALTER TABLE <table> ENGINE=InnoDB; off-peak, after a backup');
+if (count($charset_counts) > 1)
+    add_issue('low', 'Mixed table character sets: ' . implode(', ', array_keys($charset_counts)),
+        'Standardise on utf8mb4 after a backup');
+if ($leftover_tables)
+    add_issue('low', 'Tables from inactive/removed plugins: ' . implode(', ', array_keys($leftover_tables))
+        . ' (' . bytes(array_sum(array_column($leftover_tables, 'bytes'))) . ')',
+        'Confirm with the customer they are no longer needed, back up, then drop');
+if ($big_log_tables)
+    add_issue('medium', 'Large log tables: ' . implode(', ', array_map(fn($n, $sz) => "$n (" . bytes($sz) . ')', array_keys($big_log_tables), $big_log_tables)),
+        'Reduce log retention in the owning plugin, then clear old entries');
+if ($autoload_kb <= 200)                                         add_win("Autoloaded options size is healthy ({$autoload_kb} KB)");
+if ((int) $expired_transients === 0)                             add_win('No expired transients');
+if ((int) $revision_count <= 100)                                add_win("Post revision count is healthy ({$revision_count})");
+if (isset($orphaned_postmeta) && (int) $orphaned_postmeta === 0) add_win('No orphaned postmeta');
+if (isset($orphaned_usermeta) && (int) $orphaned_usermeta === 0) add_win('No orphaned usermeta');
+if (isset($fragmented) && count($fragmented) === 0)              add_win('No table fragmentation');
+if (isset($index_issues) && $index_issues === 0)                 add_win('All core table indexes present');
+if ($tables && !$myisam_tables)                                  add_win('All tables use InnoDB');
+
 // ─────────────────────────────────────────────────────────────
 // 3. OBJECT CACHE
 // ─────────────────────────────────────────────────────────────
@@ -1364,6 +1483,16 @@ if (is_object($oc) && isset($oc->mc) && is_array($oc->mc) && $oc->mc) {
         if (isset($srv['curr_items'])) row('  Items stored', number_format((int) $srv['curr_items']));
     }
 }
+
+// ── Findings: object cache ───────────────────────────────────
+if ($alloptions_risk === 'BAD')
+    add_issue('high', 'alloptions ' . bytes($alloptions_bytes) . ' — over the Memcached ~1 MB item limit; options reload from the DB every request',
+        'Reduce autoloaded options (section 2) to well under 800 KB');
+elseif ($alloptions_risk === 'WARN')
+    add_issue('medium', 'alloptions ' . bytes($alloptions_bytes) . ' — approaching the Memcached ~1 MB item limit',
+        'Reduce autoloaded options (section 2) before it tips over');
+if ($alloptions_risk === null && $memcached_like)
+    add_win('alloptions fits comfortably in Memcached (' . bytes($alloptions_bytes) . ')');
 
 // ─────────────────────────────────────────────────────────────
 // 4. PLUGINS
@@ -1516,6 +1645,10 @@ if ($found_disallowed) {
 }
 
 // ── Display: notable active plugins ─────────────────────────
+// Is a page builder active? Used by the revisions advice (section 11) and the
+// User OPcache assessment (section 14).
+$has_builder = !empty(array_filter($found_perf_plugins, fn($p) => $p[1] === 'builder'));
+
 if ($found_perf_plugins) {
     heading('Notable active plugins:');
     foreach ($found_perf_plugins as $slug => $p) {
@@ -1634,6 +1767,19 @@ if ($opt_quick) {
         good('No closed or abandoned plugins found');
     }
 }
+
+// ── Findings: plugins ────────────────────────────────────────
+if ($wporg_closed)
+    add_issue('high', 'Active plugin(s) closed on wordpress.org: ' . implode(', ', array_keys($wporg_closed)),
+        'Check the closure reason on wordpress.org (often security); replace');
+if ($wporg_stale)
+    add_issue('medium', 'Active plugin(s) not updated in 2+ years: ' . implode(', ', array_keys($wporg_stale)),
+        'Look for maintained alternatives');
+if ($plugins_needing_update > 0)
+    add_issue('low', "$plugins_needing_update plugin(s) have updates available",
+        'Update after a backup — list above');
+if ($plugins_needing_update === 0) add_win('All plugins are up to date');
+if (!$opt_quick && !$wporg_closed && !$wporg_stale) add_win('No closed or abandoned plugins on wordpress.org');
 
 // ─────────────────────────────────────────────────────────────
 // 5. WP QUERY & HOOK STATS (WordPress boot)
@@ -1915,6 +2061,39 @@ if ($situational) {
     note('These only run in the admin, on save, over REST/AJAX, etc., so they rarely affect visitors.');
 }
 
+// ── Findings: queries & hooks ────────────────────────────────
+if ($diag_boot_queries > 100)
+    add_issue('medium', "$diag_boot_queries DB queries during boot (expected ≤30 with an object cache)",
+        $savequeries_on ? 'See "Boot queries by source" above' : 'Re-run with SAVEQUERIES on to find the source');
+elseif ($diag_boot_queries > 30)
+    add_issue('low', "$diag_boot_queries DB queries during boot (expected ≤30 with an object cache)",
+        $savequeries_on ? 'See "Boot queries by source" above' : 'Re-run with SAVEQUERIES on to find the source');
+if ($slow_boot_query && $slow_boot_query[0] > 0.05)
+    add_issue('medium', 'Slow boot query: ' . ms($slow_boot_query[0]) . ' from ' . $slow_boot_query[1] . ' — runs on every uncached request',
+        'Check the query above for a missing index or a plugin setting that triggers it');
+// Repeated queries from plugins/theme only — core repeats aren't actionable.
+// $query_patterns is sorted by count, so stop at the first one under 10.
+$repeat_flagged = 0;
+foreach ($query_patterns as $qp) {
+    if ($qp['count'] < 10 || $repeat_flagged >= 3) break;
+    if (!is_added_source($qp['source'])) continue;
+    $repeat_flagged++;
+    add_issue('low', "Same query shape run {$qp['count']}× during boot from {$qp['source']} (N+1 pattern)",
+        'Look for a plugin setting that disables the feature, or report to the developer');
+}
+if ($added_callbacks > 3000)
+    add_issue('low', number_format($added_callbacks) . ' hook callbacks added by plugins/theme'
+        . ($top_added_src ? " (largest: {$top_added_src[0]}, {$top_added_src[2]}%)" : ''),
+        'Review whether every plugin is needed; time them with wp-profile-diag.sh');
+if ($repeat_hook_hits) {
+    arsort($repeat_hook_hits);
+    $rh = [];
+    foreach (array_slice($repeat_hook_hits, 0, 3, true) as $h => $n) $rh[] = "$h ($n)";
+    add_issue('low', 'Plugin/theme callbacks on hooks that run many times per page: ' . implode(', ', $rh),
+        'Measure the real cost with wp-profile-diag.sh');
+}
+if ($diag_boot_queries <= 30) add_win("Low DB query count during boot ($diag_boot_queries)");
+
 // ─────────────────────────────────────────────────────────────
 // 5b. PHP CODE FOOTPRINT
 // ─────────────────────────────────────────────────────────────
@@ -2005,6 +2184,11 @@ if ($opt_quick) {
         if (!$fits) note('More PHP files than OPcache slots — some files will be recompiled on every request');
     }
 }
+
+// ── Findings: PHP code footprint ─────────────────────────────
+if ($heaviest_plugin && $heaviest_plugin[1] > 150)
+    add_issue('low', "Heaviest plugin by code loaded: {$heaviest_plugin[0]} ({$heaviest_plugin[1]} PHP files at boot)",
+        'Check it is needed; consider a lighter alternative or User OPcache (section 14)');
 
 // ─────────────────────────────────────────────────────────────
 // 6. CRON
@@ -2156,6 +2340,29 @@ if ($plugin_cron) {
     good('No non-core cron hooks found');
 }
 
+// ── Findings: WP-Cron ────────────────────────────────────────
+if (!(defined('DISABLE_WP_CRON') && DISABLE_WP_CRON))
+    add_issue('low', 'WP-Cron runs on HTTP requests',
+        "define('DISABLE_WP_CRON', true); with a server-side cron");
+if (isset($fast_hooks) && count($fast_hooks) > 0)
+    add_issue('low', count($fast_hooks) . ' cron hook(s) run more often than every 5 min',
+        'Find the owning plugin (list above) and reduce the frequency in its settings');
+if ($cron_lag > 3600)
+    add_issue('medium', 'Oldest overdue cron event is ' . round($cron_lag / 3600, 1) . ' h late — cron is not running regularly',
+        'Check how cron is triggered (DISABLE_WP_CRON without a server cron?); wp cron event run --due-now');
+if ($cron_option_bytes > 204800)
+    add_issue($cron_option_bytes > 1048576 ? 'high' : 'medium', "'cron' option is " . bytes($cron_option_bytes) . ' — autoloaded on every request',
+        'Clear duplicate/orphaned events (below); look for a plugin scheduling one-off events in bulk');
+if ($cron_duplicates)
+    add_issue('medium', array_sum($cron_duplicates) . ' duplicated recurring event(s): ' . implode(', ', array_slice(array_keys($cron_duplicates), 0, 5)),
+        'wp cron event delete <hook> removes all copies — the plugin normally re-adds one; check for the plugin bug');
+if (count($cron_orphans) >= 5)
+    add_issue('low', count($cron_orphans) . ' scheduled hook(s) with no callback (possibly removed plugins)',
+        'Confirm the plugin is gone, then wp cron event delete <hook>');
+if (isset($fast_hooks) && count($fast_hooks) === 0) add_win('No unusually frequent cron schedules');
+if ($overdue === 0)                                  add_win('No overdue cron events');
+if (!$cron_duplicates)                               add_win('No duplicated recurring cron events');
+
 // ─────────────────────────────────────────────────────────────
 // 6b. ACTION SCHEDULER
 // ─────────────────────────────────────────────────────────────
@@ -2224,6 +2431,20 @@ if (!$as_exists) {
             row('Top pending/failed hooks', $heavy_skip_reason($as_table), 'INFO');
         }
     }
+}
+
+// ── Findings: Action Scheduler ───────────────────────────────
+if ($as_exists) {
+    if ($as_past_due > 100)
+        add_issue($as_past_due > 1000 ? 'high' : 'medium', number_format($as_past_due) . ' Action Scheduler actions over an hour past due',
+            'Check WP-Cron is running (section 6); work the queue with wp action-scheduler run');
+    if (($as_counts['failed'] ?? 0) > 1000)
+        add_issue('medium', number_format($as_counts['failed']) . ' failed Action Scheduler actions',
+            'Fix the cause for the top failed hooks (above), then clear them');
+    if (($as_counts['complete'] ?? 0) > 100000 || ($as_oldest_complete_days ?? 0) > 45)
+        add_issue('medium', number_format($as_counts['complete'] ?? 0) . ' completed actions retained (' . bytes($as_size) . ') — clean-up not keeping up',
+            'Check action_scheduler_cleanup is running; shorten retention via the action_scheduler_retention_period filter');
+    if ($as_past_due !== null && $as_past_due <= 100) add_win('Action Scheduler queue is keeping up');
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -2490,6 +2711,66 @@ $anon_cookie_names = array_values(array_unique($anon_cookie_names));
 $slow_templates = array_filter($template_results, fn($r) => $r['uncached'] !== null && $r['uncached'] > 0.6);
 $home_uncached  = $template_results['Homepage']['uncached'] ?? ($ttfb ?? null);
 
+// ── Findings: HTTP self-check ────────────────────────────────
+// Batcache: the warm (2nd) request header is the most reliable signal
+$batcache_hit   = $x_nananana2 !== null && stripos($x_nananana2, 'Batcache-Hit') !== false;
+$batcache_set   = ($x_nananana !== null && stripos($x_nananana, 'Batcache-Set') !== false)
+               || ($x_nananana2 !== null && stripos($x_nananana2, 'Batcache-Set') !== false);
+$batcache_seen  = $x_nananana !== null || $x_nananana2 !== null;
+if (!$batcache_hit && !$batcache_set && !$batcache_seen && $is_batcache)
+    add_issue('high', 'Batcache drop-in present but x-nananana absent — Batcache may be bypassed',
+        'Check for cookies (section 8b), DONOTCACHEPAGE or headers that bypass it');
+elseif (!$batcache_hit && $batcache_set)
+    add_issue('medium', 'Batcache SET on warm request — HIT not confirmed',
+        'Re-test; check vary headers and cookies');
+elseif (!$batcache_seen && !$is_batcache)
+    add_issue('high', 'No Batcache drop-in and x-nananana absent — page caching likely not active',
+        'Check WP_CACHE and advanced-cache.php');
+if ($is_batcache && !$bc_customised)
+    add_issue('low', 'Batcache cache lifetime not extended',
+        'Add to wp-config.php: max_age=86400, seconds=0, times=1');
+
+// Edge cache (x-ac)
+$edge_hit    = ($x_ac2 !== null && stripos($x_ac2, 'HIT') !== false)
+            || ($x_ac !== null && stripos($x_ac, 'HIT') !== false);
+$edge_bypass = ($x_ac !== null && stripos($x_ac, 'BYPASS') !== false)
+            || ($x_ac2 !== null && stripos($x_ac2, 'BYPASS') !== false);
+$edge_miss   = !$edge_hit && !$edge_bypass
+            && (($x_ac !== null && stripos($x_ac, 'MISS') !== false)
+                || ($x_ac2 !== null && stripos($x_ac2, 'MISS') !== false));
+if ($edge_bypass)
+    add_issue('high', 'Edge cache BYPASS (x-ac)',
+        'Check cookies (section 8b) and cache-control headers');
+elseif ($edge_miss)
+    add_issue('medium', 'Edge cache MISS on warm request (x-ac)',
+        'Re-test; check cache-control/vary headers');
+elseif ($x_ac === null && $x_ac2 === null)
+    add_issue('medium', 'x-ac header absent — edge cache may be off',
+        'Enable edge cache in the Pressable dashboard');
+
+if ($slow_templates) {
+    $slow_list = implode(', ', array_map(fn($l, $r) => "$l " . ms($r['uncached']), array_keys($slow_templates), $slow_templates));
+    $worst     = max(array_map(fn($r) => $r['uncached'], $slow_templates));
+    add_issue($worst > 1.5 ? 'high' : 'medium', "Slow uncached response times: $slow_list",
+        'Profile with wp-profile-diag.sh; reduce plugin load and DB bloat');
+}
+if (isset($home_html)) {
+    if ($home_html['scripts'] > 20 || $home_html['stylesheets'] > 15)
+        add_issue('medium', "Homepage loads {$home_html['scripts']} scripts / {$home_html['stylesheets']} stylesheets",
+            'Find plugins enqueuing assets site-wide; unload where unused');
+    if ($home_html['blocking_head_scripts'] > 5)
+        add_issue('low', "{$home_html['blocking_head_scripts']} render-blocking scripts in <head>",
+            'defer/async via an optimisation plugin');
+    if (count($home_html['third_party_hosts']) > 10)
+        add_issue('low', count($home_html['third_party_hosts']) . ' third-party domains on the homepage',
+            'Review each; preconnect the critical ones');
+}
+if ($batcache_hit)                  add_win('Batcache HIT confirmed on warm request (x-nananana)');
+if ($is_batcache && $bc_customised) add_win('Batcache lifetime extended in wp-config.php (' . implode(', ', $bc_parts ?? []) . ')');
+if ($edge_hit)                      add_win('Edge cache HIT confirmed (x-ac)');
+if (isset($ttfb) && $ttfb < 0.3)    add_win('Excellent TTFB (' . ms($ttfb) . ')');
+if ($template_results && !$slow_templates) add_win('All tested page types under 600ms uncached');
+
 // ─────────────────────────────────────────────────────────────
 // 8b. COOKIES
 // ─────────────────────────────────────────────────────────────
@@ -2570,6 +2851,12 @@ if ($is_cli) {
     }
 }
 
+// ── Findings: cookies ────────────────────────────────────────
+if ($anon_cookie_names)
+    add_issue('high', 'Cookies set for anonymous visitors (' . implode(', ', $anon_cookie_names) . ') — usually prevent page caching',
+        'Find the plugin setting them; restrict to pages that need them (cart/checkout/login)');
+else
+    add_win('No cookies set for anonymous visitors');
 
 section('9. WP-CONFIG CONSTANTS');
 
@@ -2750,6 +3037,23 @@ if ($php_error_log && file_exists($php_error_log)) {
     note('Absence is normal on managed hosting where logs are handled at server level');
 }
 
+// ── Findings: filesystem ─────────────────────────────────────
+if (isset($large_file_count) && $large_file_count > 50)
+    add_issue('low', "$large_file_count images over 2 MB",
+        'Compress/optimise or off-load media');
+if ($image_size_count > 12)
+    add_issue('low', "$image_size_count registered image sizes — " . ($image_size_count + 1) . ' files per upload',
+        'Remove unused sizes registered by theme/plugins');
+if (!$big_threshold)
+    add_issue('low', 'big_image_size_threshold disabled — full-size uploads kept unscaled',
+        'Remove the filter that disables it');
+if (isset($debug_size) && $debug_size > 5242880)
+    add_issue('low', 'debug.log is ' . bytes($debug_size),
+        'Investigate the errors, then rotate/clear');
+if (isset($php_log_size) && $php_log_size > 10485760)
+    add_issue('low', 'PHP error_log is ' . bytes($php_log_size),
+        'Investigate the errors, then rotate/clear');
+
 // ─────────────────────────────────────────────────────────────
 // 11. WORDPRESS SITE HEALTH
 // ─────────────────────────────────────────────────────────────
@@ -2869,6 +3173,29 @@ if (is_multisite()) {
     row('  Archived sites', $archived);
     row('  Deleted sites',  $deleted);
 }
+
+// ── Findings: site health ────────────────────────────────────
+if ($theme_new_ver)
+    add_issue('low', 'Active theme "' . $theme->get('Name') . "\" update available (→ $theme_new_ver)",
+        'Update after a backup');
+if ($parent_new_ver)
+    add_issue('low', 'Parent theme "' . $parent->get('Name') . "\" update available (→ $parent_new_ver)",
+        'Update after a backup');
+if (isset($orphaned_terms) && (int) $orphaned_terms > 500)
+    add_issue('low', "Orphaned term relationships: {$orphaned_terms}",
+        'Remove after a backup, then wp term recount <taxonomy>');
+// Limit revisions when a page builder is active or there's a lot of content
+$high_content_count = ($total_published_content ?? 0) >= 500;
+if (!defined('WP_POST_REVISIONS') || WP_POST_REVISIONS === true || (is_int(WP_POST_REVISIONS) && WP_POST_REVISIONS > 10)) {
+    if ($has_builder || $high_content_count) {
+        $rev_reasons = [];
+        if ($has_builder)        $rev_reasons[] = 'page builder active';
+        if ($high_content_count) $rev_reasons[] = number_format($total_published_content) . ' published posts/pages';
+        add_issue('low', 'Revisions unlimited or >10 (' . implode(', ', $rev_reasons) . ')',
+            "define('WP_POST_REVISIONS', 5); in wp-config.php");
+    }
+}
+if (!$theme_new_ver && !$parent_new_ver) add_win('Active theme is up to date');
 
 // ─────────────────────────────────────────────────────────────
 // 12. WOOCOMMERCE (only if WooCommerce is active)
@@ -3009,6 +3336,22 @@ if (!class_exists('WooCommerce')) {
     }
 }
 
+// ── Findings: WooCommerce ────────────────────────────────────
+if (class_exists('WooCommerce')) {
+    if (isset($wc_new_ver) && $wc_new_ver && isset($wc_current_ver) && version_compare($wc_current_ver, $wc_new_ver, '<'))
+        add_issue('medium', "WooCommerce outdated ($wc_current_ver → $wc_new_ver)",
+            'Update after a backup — test on staging first');
+    if (isset($hpos_option) && $hpos_option !== 'yes' && isset($total_order_count) && $total_order_count >= 500)
+        add_issue('medium', 'HPOS not enabled with ' . number_format($total_order_count) . ' orders',
+            'WooCommerce → Settings → Advanced → Features (sync first; test on staging)');
+    if (isset($wc_new_ver) && !($wc_new_ver && version_compare($wc_current_ver, $wc_new_ver, '<')))
+        add_win('WooCommerce is up to date (' . ($wc_current_ver ?? '') . ')');
+    if (isset($abandoned) && (int) $abandoned === 0)
+        add_win('No expired WooCommerce sessions');
+    if (isset($hpos_option) && $hpos_option === 'yes')
+        add_win('HPOS is enabled');
+}
+
 // ─────────────────────────────────────────────────────────────
 // 13. OUTBOUND HTTP HEALTH
 // ─────────────────────────────────────────────────────────────
@@ -3049,7 +3392,6 @@ row('Loopback (admin-ajax)', $lb_ok ? 'OK' : (is_wp_error($loopback) ? $loopback
 // signs that the site would benefit, and reminds you to verify first.
 section('14. USER OPCACHE ASSESSMENT');
 
-$has_builder = !empty(array_filter($found_perf_plugins, fn($p) => $p[1] === 'builder'));
 $opc_signals = []; // human-readable reasons the site would benefit
 if ($site_files >= 600)               $opc_signals[] = number_format($site_files) . ' PHP files loaded at boot';
 if (count($active_plugins) >= 30)     $opc_signals[] = count($active_plugins) . ' active plugins';
@@ -3075,315 +3417,28 @@ if ($user_opcache_recommended) {
     note('This script does not check whether User OPcache is enabled — verify that it isn\'t already on before recommending it.');
 }
 
+// ── Findings: User OPcache ───────────────────────────────────
+if ($user_opcache_recommended)
+    add_issue('medium', 'User OPcache worth considering — ' . implode(', ', $opc_signals),
+        'Premium sites only. Verify it is not already enabled before recommending');
+
 // ─────────────────────────────────────────────────────────────
 // SUMMARY
 // ─────────────────────────────────────────────────────────────
 section('SUMMARY & RECOMMENDATIONS');
 
-// Each issue is added with add_issue(impact, internal text, customer wording).
-//   high   — directly hurts speed for visitors or risks the site's health
-//   medium — noticeable overhead or a growing problem
-//   low    — housekeeping / good practice
-// Customer wording is written so it can be pasted to a customer as-is.
-
-// ── Page caching ─────────────────────────────────────────────
-// Batcache: use the warm (2nd) request header for the most reliable signal
-$batcache_hit   = $x_nananana2 !== null && stripos($x_nananana2, 'Batcache-Hit') !== false;
-$batcache_set   = ($x_nananana !== null && stripos($x_nananana, 'Batcache-Set') !== false)
-               || ($x_nananana2 !== null && stripos($x_nananana2, 'Batcache-Set') !== false);
-$batcache_seen  = $x_nananana !== null || $x_nananana2 !== null;
-if (!$batcache_hit && !$batcache_set && !$batcache_seen && $is_batcache)
-    add_issue('high', 'Batcache drop-in is present but x-nananana header was absent — Batcache may be bypassed',
-        'Your pages don\'t appear to be served from our page cache, so every visit is being built from scratch. We\'d like to look into what is bypassing the cache.');
-elseif (!$batcache_hit && $batcache_set)
-    add_issue('medium', 'Batcache SET on warm request — cache was written but a HIT was not confirmed');
-elseif (!$batcache_seen && !$is_batcache)
-    add_issue('high', 'No Batcache drop-in detected and x-nananana absent — page caching is likely not active',
-        'Page caching doesn\'t appear to be active on your site, which means every visit is built from scratch. Enabling it is usually the single biggest speed improvement available.');
-if ($is_batcache && !$bc_customised)
-    add_issue('low', 'Batcache cache lifetime not extended — add customisations to wp-config.php (max_age=86400, seconds=0, times=1)',
-        'We can extend how long pages stay in the page cache, so more visitors get a fast cached page instead of waiting for it to be rebuilt.');
-
-// Edge cache (x-ac)
-$edge_hit    = ($x_ac2 !== null && stripos($x_ac2, 'HIT') !== false)
-            || ($x_ac !== null && stripos($x_ac, 'HIT') !== false);
-$edge_bypass = ($x_ac !== null && stripos($x_ac, 'BYPASS') !== false)
-            || ($x_ac2 !== null && stripos($x_ac2, 'BYPASS') !== false);
-$edge_miss   = !$edge_hit && !$edge_bypass
-            && (($x_ac !== null && stripos($x_ac, 'MISS') !== false)
-                || ($x_ac2 !== null && stripos($x_ac2, 'MISS') !== false));
-if ($edge_bypass)
-    add_issue('high', 'Edge cache BYPASS (x-ac) — caching is being skipped; investigate cache-busting cookies or headers',
-        'Our edge cache is being bypassed for your pages, so visitors aren\'t getting the fastest possible response. This is usually caused by a plugin setting cookies or headers that disable caching.');
-elseif ($edge_miss)
-    add_issue('medium', 'Edge cache MISS on warm request (x-ac) — page may not be caching at the edge');
-elseif ($x_ac === null && $x_ac2 === null)
-    add_issue('medium', 'x-ac header absent — ensure edge cache is enabled',
-        'The edge cache doesn\'t appear to be enabled for your site. Turning it on serves cached pages from a location closer to your visitors.');
-
-if ($anon_cookie_names)
-    add_issue('high', 'Cookies set for anonymous visitors (' . implode(', ', $anon_cookie_names) . ') — these usually prevent page caching',
-        'Your site sets cookies (' . implode(', ', $anon_cookie_names) . ') for visitors who aren\'t logged in. This usually stops pages from being cached, so each visit is slower. The plugin setting them can normally be configured to only do so where needed (for example, on the basket or checkout).');
-
-// ── Response times ───────────────────────────────────────────
-if ($slow_templates) {
-    $slow_list = implode(', ', array_map(fn($l, $r) => "$l " . ms($r['uncached']), array_keys($slow_templates), $slow_templates));
-    $worst = max(array_map(fn($r) => $r['uncached'], $slow_templates));
-    add_issue($worst > 1.5 ? 'high' : 'medium', "Slow uncached response times: $slow_list",
-        'Some of your pages take a long time to generate when they aren\'t already cached (' . $slow_list . '). Every visitor who isn\'t served from cache — including logged-in users and shoppers — waits that long before the page starts loading. Reducing plugin load and database bloat (see below) will bring this down.');
-}
-
-// ── User OPcache ─────────────────────────────────────────────
-if ($user_opcache_recommended)
-    add_issue('medium', 'Consider User OPcache (Premium sites only) — ' . implode(', ', $opc_signals) . '. Verify whether it is already enabled before recommending.',
-        'Your site loads a large amount of PHP code on every uncached page view (' . implode(', ', $opc_signals) . '). User OPcache keeps that code compiled in memory between requests, which can noticeably reduce the time your server spends building each page. Please note that User OPcache is currently only available on Premium sites.');
-
-// ── Database ─────────────────────────────────────────────────
-if ($alloptions_risk === 'BAD')
-    add_issue('high', 'alloptions is ' . bytes($alloptions_bytes) . ' — too big for Memcached (~1 MB limit); every request reloads options from the DB',
-        'Your site\'s settings that load on every page (' . bytes($alloptions_bytes) . ') have grown too large to fit in the object cache, so they\'re read from the database on every single request. Cleaning these up should give a noticeable speed improvement'
-        . ($top_autoload_owner ? ' — the largest share comes from ' . $top_autoload_owner . '.' : '.'));
-elseif ($alloptions_risk === 'WARN')
-    add_issue('medium', 'alloptions is ' . bytes($alloptions_bytes) . ' — approaching the Memcached 1 MB item limit');
-if ($autoload_kb > 200)
-    add_issue($autoload_kb > 800 ? 'high' : 'medium',
-        "Autoloaded options are large ({$autoload_kb} KB)" . ($top_autoload_owner ? " — largest source: $top_autoload_owner" : '') . ' — see breakdown in section 2',
-        "Your site loads {$autoload_kb} KB of settings on every page view" . ($top_autoload_owner ? ", much of it from $top_autoload_owner" : '') . '. Reducing this — often by clearing out data left by old plugins — speeds up every request.');
-// Multisite: other sites in the network with large autoloaded options
-if ($ms_autoload_bad)
-    add_issue('high', count($ms_autoload_bad) . ' site(s) in the network have over 800 KB of autoloaded options: '
-        . implode(', ', array_slice($ms_autoload_bad, 0, 5)) . ' — see network table in section 2',
-        'Some sites in your network load a very large amount of settings on every page view, close to or over the limit our object cache can store. Those sites will be slower until the data is reduced — often by clearing out settings left behind by old plugins.');
-if ($ms_autoload_warn)
-    add_issue('medium', count($ms_autoload_warn) . ' site(s) in the network have over 200 KB of autoloaded options: '
-        . implode(', ', array_slice($ms_autoload_warn, 0, 5)));
-if ($huge_autoloads)
-    add_issue('medium', count($huge_autoloads) . ' individual autoloaded option(s) over 100 KB: '
-        . implode(', ', array_map(fn($r) => $r->option_name, array_slice($huge_autoloads, 0, 5))));
-if ((int)$expired_transients > 100)
-    add_issue('low', "Many expired transients ({$expired_transients}) — run WP-CLI: wp transient delete --expired"
-        . (is_multisite() && $expired_site > 0 ? ' (and add --network for the network-wide site transients)' : ''));
-if ((int)$revision_count > 500)
-    add_issue('low', "High revision count ({$revision_count}) — set WP_POST_REVISIONS in wp-config.php",
-        'Your database is storing ' . number_format((int) $revision_count) . ' old copies of posts and pages. Limiting how many revisions are kept will keep the database lean.');
-// Recommend limiting revisions if a page builder is active or total content is high
-$high_content_count = ($total_published_content ?? 0) >= 500;
-if (!defined('WP_POST_REVISIONS') || WP_POST_REVISIONS === true || (is_int(WP_POST_REVISIONS) && WP_POST_REVISIONS > 10)) {
-    if ($has_builder || $high_content_count) {
-        $rev_reasons = [];
-        if ($has_builder)        $rev_reasons[] = 'page builder detected';
-        if ($high_content_count) $rev_reasons[] = number_format($total_published_content) . ' published posts/pages';
-        add_issue('low', 'Consider setting WP_POST_REVISIONS to 5–10 (' . implode(', ', $rev_reasons) . ') — revisions can accumulate quickly and bloat the database');
-    }
-}
-if ((int)$spam_comments > 500)
-    add_issue('low', 'High spam comment count — empty spam from Dashboard > Comments');
-if ($postmeta_by_owner && $top_postmeta_owner && reset($postmeta_by_owner) > 104857600)
-    add_issue('medium', "$top_postmeta_owner accounts for " . bytes(reset($postmeta_by_owner)) . ' of postmeta',
-        "$top_postmeta_owner stores " . bytes(reset($postmeta_by_owner)) . ' of data against your posts and pages. It\'s worth checking that plugin\'s settings for options to clean up old data.');
-if (isset($orphaned_postmeta) && (int)$orphaned_postmeta > 1000)
-    add_issue('low', "Large orphaned postmeta count ({$orphaned_postmeta} rows) — safe to clean up");
-if (isset($orphaned_usermeta) && (int)$orphaned_usermeta > 500)
-    add_issue('low', "Orphaned usermeta rows ({$orphaned_usermeta}) — may indicate plugin cleanup issues");
-if (isset($orphaned_terms) && (int)$orphaned_terms > 500)
-    add_issue('low', "Orphaned term relationships ({$orphaned_terms}) — run wp term recount");
-if (isset($fragmented) && count($fragmented) > 0)
-    add_issue('low', count($fragmented) . ' fragmented table(s) detected — consider OPTIMIZE TABLE');
-if (isset($index_issues) && $index_issues > 0)
-    add_issue('medium', "$index_issues missing core table index(es) detected");
-if ($myisam_tables)
-    add_issue('medium', count($myisam_tables) . ' MyISAM table(s) — convert to InnoDB (ALTER TABLE … ENGINE=InnoDB)',
-        'Some of your database tables use an older storage format (MyISAM) that locks the whole table whenever it\'s written to. Converting them to InnoDB avoids slow-downs when the site is busy.');
-if (count($charset_counts) > 1)
-    add_issue('low', 'Mixed table character sets (' . implode(', ', array_keys($charset_counts)) . ') — standardise on utf8mb4');
-if ($leftover_tables) {
-    $lt_bytes = array_sum(array_column($leftover_tables, 'bytes'));
-    add_issue('low', 'Tables from inactive/removed plugins: ' . implode(', ', array_keys($leftover_tables)) . ' (' . bytes($lt_bytes) . ')',
-        'Your database still contains ' . bytes($lt_bytes) . ' of tables from plugins that are no longer active (' . implode(', ', array_keys($leftover_tables)) . '). Once you\'ve confirmed they\'re no longer needed, removing them makes backups faster and smaller.');
-}
-if ($big_log_tables)
-    add_issue('medium', 'Large log tables: ' . implode(', ', array_map(fn($n, $s) => "$n (" . bytes($s) . ')', array_keys($big_log_tables), $big_log_tables)),
-        'Some plugins are keeping large logs in your database (' . bytes(array_sum($big_log_tables)) . ' in total). Reducing the log retention in those plugins\' settings will shrink the database and speed up backups.');
-
-// ── Cron & Action Scheduler ──────────────────────────────────
-if (!(defined('DISABLE_WP_CRON') && DISABLE_WP_CRON))
-    add_issue('low', 'WP-Cron runs on HTTP requests — consider DISABLE_WP_CRON with server cron');
-if (isset($fast_hooks) && count($fast_hooks) > 0)
-    add_issue('low', count($fast_hooks) . ' cron hook(s) running more often than every 5 min');
-if ($cron_lag > 3600)
-    add_issue('medium', 'Oldest overdue cron event is ' . round($cron_lag / 3600, 1) . ' hours late — cron isn\'t running regularly',
-        'Scheduled tasks on your site (such as publishing scheduled posts, sending emails and clean-up jobs) are running late. We\'d recommend checking how scheduled tasks are being triggered.');
-if ($cron_option_bytes > 204800)
-    add_issue($cron_option_bytes > 1048576 ? 'high' : 'medium', "The 'cron' option is " . bytes($cron_option_bytes) . ' — loaded on every request');
-if ($cron_duplicates)
-    add_issue('medium', array_sum($cron_duplicates) . ' duplicated recurring cron event(s): ' . implode(', ', array_slice(array_keys($cron_duplicates), 0, 5)),
-        'Some scheduled tasks have been scheduled several times over, so the same work is being repeated. This is usually a plugin bug and the duplicates can be cleared safely.');
-if (count($cron_orphans) >= 5)
-    add_issue('low', count($cron_orphans) . ' scheduled cron hook(s) with no callback (possibly from removed plugins) — review section 6');
-if ($as_exists) {
-    if ($as_past_due > 100)
-        add_issue($as_past_due > 1000 ? 'high' : 'medium', number_format($as_past_due) . ' Action Scheduler actions are over an hour past due',
-            'Your site has a backlog of ' . number_format($as_past_due) . ' background tasks that should already have run. A backlog like this adds load to the server and can delay things like order emails and stock updates.');
-    if (($as_counts['failed'] ?? 0) > 1000)
-        add_issue('medium', number_format($as_counts['failed']) . ' failed Action Scheduler actions — see top hooks in section 6b');
-    if (($as_counts['complete'] ?? 0) > 100000 || ($as_oldest_complete_days ?? 0) > 45)
-        add_issue('medium', 'Action Scheduler is retaining ' . number_format($as_counts['complete'] ?? 0) . ' completed actions (' . bytes($as_size) . ') — the clean-up task is not keeping up',
-            'Your site is keeping a large history of completed background tasks (' . bytes($as_size) . '). Clearing this out reduces database size and speeds up the admin area.');
-}
-
-// ── Plugins, themes & core ───────────────────────────────────
-if ($wporg_closed)
-    add_issue('high', 'Active plugin(s) closed on wordpress.org: ' . implode(', ', array_keys($wporg_closed)),
-        'The following plugins have been removed from the WordPress.org plugin directory: ' . implode(', ', array_keys($wporg_closed)) . '. Plugins are often closed because of unfixed security issues, so we\'d recommend replacing them.');
-if ($wporg_stale)
-    add_issue('medium', 'Active plugin(s) not updated in 2+ years: ' . implode(', ', array_keys($wporg_stale)),
-        'These plugins haven\'t been updated by their developers in over two years: ' . implode(', ', array_keys($wporg_stale)) . '. They may no longer be maintained, which can cause compatibility, performance and security problems over time.');
-if ($heaviest_plugin && $heaviest_plugin[1] > 150)
-    add_issue('low', "Heaviest plugin by code loaded: {$heaviest_plugin[0]} ({$heaviest_plugin[1]} PHP files at boot)");
-if (defined('WP_DEBUG') && WP_DEBUG)
-    add_issue('medium', 'WP_DEBUG is ON in production');
-if (isset($php_minimum) && $php_minimum && version_compare(PHP_VERSION, $php_minimum, '<'))
-    add_issue('high', 'PHP ' . PHP_VERSION . " is below WordPress minimum ($php_minimum) — upgrade urgently");
-elseif (isset($php_recommended) && $php_recommended && version_compare(PHP_VERSION, $php_recommended, '<'))
-    add_issue('medium', 'PHP ' . PHP_VERSION . " is below WordPress recommended version ($php_recommended)");
-if (isset($wp_latest_ver) && $wp_latest_ver && version_compare($wp_current_ver, $wp_latest_ver, '<'))
-    add_issue('medium', "WordPress is outdated ($wp_current_ver → $wp_latest_ver)",
-        "Your site is running WordPress $wp_current_ver; the latest version is $wp_latest_ver. Updating brings performance and security improvements.");
-if (isset($theme_new_ver) && $theme_new_ver)
-    add_issue('low', "Active theme \"" . $theme->get('Name') . "\" has an update available (→ $theme_new_ver)");
-if (isset($parent_new_ver) && $parent_new_ver)
-    add_issue('low', "Parent theme \"" . $parent->get('Name') . "\" has an update available (→ $parent_new_ver)");
-if ($plugins_needing_update > 0)
-    add_issue('low', "$plugins_needing_update plugin(s) have updates available — see section 4");
-if (isset($wc_new_ver) && $wc_new_ver && isset($wc_current_ver) && version_compare($wc_current_ver, $wc_new_ver, '<'))
-    add_issue('medium', "WooCommerce is outdated ($wc_current_ver → $wc_new_ver)");
-if (isset($hpos_option) && $hpos_option !== 'yes' && isset($total_order_count) && $total_order_count >= 500)
-    add_issue('medium', "HPOS (High-Performance Order Storage) is not enabled — with " . number_format($total_order_count) . " orders, enabling it will improve order query performance (WooCommerce → Settings → Advanced → Features)",
-        'WooCommerce\'s High-Performance Order Storage isn\'t enabled. With ' . number_format($total_order_count) . ' orders, switching it on (WooCommerce → Settings → Advanced → Features) will make order searches and the orders screen noticeably faster.');
-
-// ── Queries & hooks (section 5) ──────────────────────────────
-if ($diag_boot_queries > 100)
-    add_issue('medium', "$diag_boot_queries database queries while WordPress loads — something is bypassing the object cache or querying on every load",
-        'Your site runs an unusually high number of database queries every time WordPress starts up, before any page content is built. Reducing these (usually by finding the plugin responsible) will speed up every uncached page view.');
-elseif ($diag_boot_queries > 30)
-    add_issue('low', "$diag_boot_queries database queries while WordPress loads (expected ~30 or fewer with an object cache)");
-if ($slow_boot_query && $slow_boot_query[0] > 0.05)
-    add_issue('medium', 'Slow query during boot: ' . ms($slow_boot_query[0]) . ' from ' . $slow_boot_query[1] . ' — runs on every uncached request',
-        'One database query that runs on every uncached page load is slow (' . ms($slow_boot_query[0]) . '). It comes from ' . $slow_boot_query[1] . ', so it is worth checking that plugin\'s settings or asking its developer about it.');
-// Repeated queries from plugins/theme only — core repeats aren't actionable.
-// $query_patterns is sorted by count, so stop at the first one under 10.
-$repeat_flagged = 0;
-foreach ($query_patterns as $p) {
-    if ($p['count'] < 10 || $repeat_flagged >= 3) break;
-    if (!is_added_source($p['source'])) continue;
-    $repeat_flagged++;
-    add_issue('low', "The same query (with different values) ran {$p['count']} times during boot from {$p['source']} — likely a loop that could be batched or cached");
-}
-if ($added_callbacks > 3000)
-    add_issue('low', 'Plugins/theme add ' . number_format($added_callbacks) . ' hook callbacks — a heavy code footprint on every uncached request'
-        . ($top_added_src ? " (largest: {$top_added_src[0]}, {$top_added_src[2]}%)" : ''),
-        'Your plugins and theme attach a large amount of code to WordPress, which runs on every uncached page view. Reviewing whether every plugin is still needed, or replacing heavy plugins with lighter alternatives, would reduce this.');
-if ($repeat_hook_hits) {
-    arsort($repeat_hook_hits);
-    $rh = [];
-    foreach (array_slice($repeat_hook_hits, 0, 3, true) as $h => $n) $rh[] = "$h ($n)";
-    add_issue('low', 'Plugin/theme code attached to hooks that run many times per page: ' . implode(', ', $rh) . ' — small costs multiply quickly');
-}
-
-// ── Front end (homepage HTML) ────────────────────────────────
-if (isset($home_html)) {
-    if ($home_html['scripts'] > 20 || $home_html['stylesheets'] > 15)
-        add_issue('medium', "Homepage loads {$home_html['scripts']} scripts and {$home_html['stylesheets']} stylesheets — check for plugins loading assets site-wide",
-            "Your homepage loads {$home_html['scripts']} JavaScript files and {$home_html['stylesheets']} stylesheets. Many plugins load their files on every page even where they aren't used; trimming these will make pages load faster in the browser.");
-    if ($home_html['blocking_head_scripts'] > 5)
-        add_issue('low', "{$home_html['blocking_head_scripts']} render-blocking scripts in <head> — consider defer/async");
-    if (count($home_html['third_party_hosts']) > 10)
-        add_issue('low', count($home_html['third_party_hosts']) . ' third-party domains on the homepage — each adds connection overhead');
-}
-
-// ── Media & logs ─────────────────────────────────────────────
-if (isset($large_file_count) && $large_file_count > 50)
-    add_issue('low', "$large_file_count images >2 MB found — consider optimising or off-loading media",
-        "There are $large_file_count images over 2 MB in your media library. Compressing them (or using an image optimisation plugin) will make pages that use them load faster.");
-if ($image_size_count > 12)
-    add_issue('low', "$image_size_count registered image sizes — each upload creates " . ($image_size_count + 1) . ' files');
-if (!$big_threshold)
-    add_issue('low', 'big_image_size_threshold is disabled — full-size uploads are kept unscaled');
-if (isset($debug_size) && $debug_size > 5242880)
-    add_issue('low', 'debug.log is very large (' . bytes($debug_size) . ') — investigate and rotate');
-if (isset($php_log_size) && $php_log_size > 10485760)
-    add_issue('low', 'PHP error_log is very large (' . bytes($php_log_size) . ') — investigate and rotate');
-
-// ── PHP OPcache health (web mode only) ───────────────────────
-if ($opcache_stats && (($oom_restarts ?? 0) + ($hash_restarts ?? 0)) > 0)
-    add_issue('medium', "PHP OPcache has restarted (OOM: $oom_restarts, hash: $hash_restarts) — it is running out of memory or key slots");
-
-// ── Positives ────────────────────────────────────────────────
-
-// Caching
-if ($batcache_hit)                  add_win('Batcache is working — confirmed HIT on warm request (x-nananana)');
-if ($is_batcache && $bc_customised) add_win('Batcache cache lifetime extended in wp-config.php (' . implode(', ', $bc_parts ?? []) . ')');
-if ($edge_hit)                      add_win('Edge cache is working — confirmed HIT (x-ac)');
-if (!$anon_cookie_names)            add_win('No cookies set for anonymous visitors');
-if ($alloptions_risk === null && $memcached_like) add_win('alloptions fits comfortably in Memcached (' . bytes($alloptions_bytes) . ')');
-
-// Performance
-if (isset($ttfb) && $ttfb < 0.3)    add_win('Excellent TTFB (' . ms($ttfb) . ')');
-if ($template_results && !$slow_templates) add_win('All tested page types respond in under 600ms uncached');
-if ($diag_boot_queries <= 30)      add_win('Low database query count while WordPress loads (' . $diag_boot_queries . ')');
-
-// PHP / WordPress versions
-if (isset($php_recommended) && !version_compare(PHP_VERSION, $php_recommended, '<'))
-    add_win('PHP ' . PHP_VERSION . ' meets WordPress recommended version');
-if (isset($wp_latest_ver) && $wp_latest_ver && !version_compare($wp_current_ver, $wp_latest_ver, '<'))
-    add_win('WordPress is up to date (' . $wp_current_ver . ')');
-
-// Plugins
-if ($plugins_needing_update === 0) add_win('All plugins are up to date');
-if (!$opt_quick && !$wporg_closed && !$wporg_stale) add_win('No closed or abandoned plugins found on wordpress.org');
-
-// Theme
-if (isset($theme_new_ver) && !$theme_new_ver && isset($parent_new_ver) && !$parent_new_ver)
-    add_win('Active theme is up to date');
-elseif (isset($theme_new_ver) && !$theme_new_ver && !$parent)
-    add_win('Active theme is up to date');
-
-// DB health
-if (isset($orphaned_postmeta) && (int)$orphaned_postmeta === 0) add_win('No orphaned postmeta');
-if (isset($orphaned_usermeta) && (int)$orphaned_usermeta === 0) add_win('No orphaned usermeta');
-if (isset($fragmented) && count($fragmented) === 0)             add_win('No table fragmentation detected');
-if (isset($index_issues) && $index_issues === 0)                add_win('All core table indexes present');
-if ($tables && !$myisam_tables)                                 add_win('All tables use InnoDB');
-if ((int)$expired_transients === 0)                             add_win('No expired transients in DB');
-if ((int)$revision_count <= 100)                                add_win('Post revision count is healthy (' . $revision_count . ')');
-if ($autoload_kb <= 200)                                        add_win('Autoloaded options size is healthy (' . $autoload_kb . ' KB)');
-
-// Cron
-if (isset($fast_hooks) && count($fast_hooks) === 0) add_win('No unusually fast cron scheduling');
-if ($overdue === 0)                                  add_win('No overdue cron events');
-if (!$cron_duplicates)                               add_win('No duplicated recurring cron events');
-if ($as_exists && $as_past_due !== null && $as_past_due <= 100) add_win('Action Scheduler queue is keeping up');
-
-// WooCommerce (only meaningful if WC is active)
-if (class_exists('WooCommerce')) {
-    if (isset($wc_new_ver) && !($wc_new_ver && version_compare($wc_current_ver, $wc_new_ver, '<')))
-        add_win('WooCommerce is up to date (' . ($wc_current_ver ?? '') . ')');
-    if (isset($abandoned) && (int)$abandoned === 0)
-        add_win('No expired WooCommerce sessions');
-    if (isset($hpos_option) && $hpos_option === 'yes')
-        add_win('HPOS (High-Performance Order Storage) is enabled');
-}
-
 // ── Print summary ────────────────────────────────────────────
 // Sort issues by impact (usort is stable in PHP 8, so order within a level is kept)
-$impact_rank = ['high' => 0, 'medium' => 1, 'low' => 2];
-usort($GLOBALS['issues'], fn($a, $b) => $impact_rank[$a['impact']] <=> $impact_rank[$b['impact']]);
+usort($GLOBALS['issues'], fn($a, $b) => IMPACT_RANK[$a['impact']] <=> IMPACT_RANK[$b['impact']]);
+
+// Short section reference for the summary, e.g. "2. DATABASE" → "§2"
+$section_ref = fn(string $title) => preg_match('/^(\w+)\./', $title, $m) ? '§' . $m[1] : $title;
 $issues = $GLOBALS['issues'];
 $wins   = $GLOBALS['wins'];
 
 if ($wins) {
     $GLOBALS['out'][] = $is_cli ? "\033[1;38;2;182;29;111m  ✓ Positives:\033[0m" : '  ✓ Positives:';
-    foreach ($wins as $w) good("  $w");
+    foreach ($wins as $w) good('  ' . $w['text'] . ' (' . $section_ref($w['section']) . ')');
 }
 $GLOBALS['out'][] = '';
 if ($is_cli) {
@@ -3391,18 +3446,10 @@ if ($is_cli) {
     $GLOBALS['out'][] = '';
 }
 if ($issues) {
-    $GLOBALS['out'][] = $is_cli ? "\033[1;38;2;182;29;111m  ⚠ Issues/Recommendations (highest impact first):\033[0m" : '  ⚠ Issues/Recommendations (highest impact first):';
-    foreach ($issues as $i) warn('  [' . strtoupper($i['impact']) . '] ' . $i['text']);
-
-    // Customer-ready wording for the issues that have it, in the same order
-    $customer_items = array_values(array_filter($issues, fn($i) => $i['customer'] !== ''));
-    if ($customer_items) {
-        $GLOBALS['out'][] = '';
-        $GLOBALS['out'][] = $is_cli ? "\033[1;38;2;182;29;111m  ✎ Suggested customer wording:\033[0m" : '  ✎ Suggested customer wording:';
-        note('Review before sending — figures and plugin names are detected automatically.');
-        foreach ($customer_items as $n => $i) {
-            item('    ' . ($n + 1) . '. ' . $i['customer']);
-        }
+    $GLOBALS['out'][] = $is_cli ? "\033[1;38;2;182;29;111m  ⚠ Issues & recommendations (highest impact first):\033[0m" : '  ⚠ Issues & recommendations (highest impact first):';
+    foreach ($issues as $i) {
+        warn('  [' . strtoupper($i['impact']) . '] ' . $i['text'] . ' (' . $section_ref($i['section']) . ')');
+        if ($i['action'] !== '') item('        → ' . $i['action']);
     }
 } else {
     good('  No major issues detected!');

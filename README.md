@@ -76,7 +76,9 @@ wp eval-file wp-perf-diag.php json
 | **WooCommerce** | Version, HPOS, products, orders, sessions, gateways, WC cron |
 | **Outbound HTTP** | Tests connectivity to api.wordpress.org, loopback health |
 | **User OPcache Assessment** | Flags when User OPcache is worth considering (Premium sites only) based on code footprint, plugin count, builder/WooCommerce, uncached TTFB and hook count. Does **not** check whether it's already enabled — verify before recommending |
-| **Summary** | Positives, issues ranked by impact (HIGH/MEDIUM/LOW), and suggested customer-ready wording |
+| **Summary** | All findings from every section ranked by impact (HIGH/MEDIUM/LOW) with the recommended action and the section they came from (e.g. §2), plus positives |
+
+Each section ends with its own **Findings & recommendations** block — what was found, its impact, and a `→` line with the suggested action — so the report can be read section by section when putting a response together.
 
 ### Enabling detailed query logging
 
