@@ -82,7 +82,7 @@ echo -e "  │${SEC}                   wp-frontend-diag.sh                    ${
 echo -e "  │${SEC}                         By Robyn                         ${PRI}│"
 echo -e "  └──────────────────────────────────────────────────────────┘${RST}"
 echo ""
-printf "  ${BLD}%-20s${RST} %s\n" "Version" "1.0.1"
+printf "  ${BLD}%-20s${RST} %s\n" "Version" "1.0.2"
 printf "  ${BLD}%-20s${RST} %s\n" "Generated" "$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 printf "  ${BLD}%-20s${RST} %s\n" "Site" "$TARGET_URL"
 
@@ -716,8 +716,14 @@ if head_start >= 0 and head_end >= 0:
 
     # Third-party domains
     note "Third-party domains referenced:"
-    echo "$FULL_BODY" | grep -oP '(https?:)?//[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}' 2>/dev/null | \
-        sed -E 's|https?://||' | cut -d/ -f1 | \
+    # -E (extended regex) rather than -P (Perl regex): macOS's built-in grep
+    # doesn't support -P, which left this list silently empty. The pattern uses
+    # no Perl-only features, so it matches the same text. Errors are no longer
+    # sent to /dev/null, so a future failure here is visible in the report.
+    # The sed step removes "https://", "http://" or a bare "//" (protocol-relative
+    # URLs such as //cdn.example.com) so only the domain is left.
+    echo "$FULL_BODY" | grep -oE '(https?:)?//[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}' | \
+        sed -E 's|^(https?:)?//||' | cut -d/ -f1 | \
         grep -v "^${DOMAIN}$" | grep -v "^$" | \
         sort | uniq -c | sort -rn | head -15 | \
         while read count domain; do
