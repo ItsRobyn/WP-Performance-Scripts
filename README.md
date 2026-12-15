@@ -27,11 +27,22 @@ wp eval-file wp-perf-diag.php
 ```
 
 **Via temporary web access**
-Upload to WordPress root, visit with secret param, delete immediately after:
-```
-https://example.com/wp-perf-diag.php?secret=pressable-diag
-```
-Change the default secret by setting the env var `WP_DIAG_SECRET`. In web mode the report is **not** saved to disk (the web root is public) — copy it from the browser.
+Web mode is **off by default** — there is no built-in secret. Before uploading:
+
+1. Generate a secret (16+ characters):
+   ```bash
+   openssl rand -hex 16
+   ```
+2. Paste it into `define('WP_PERF_DIAG_SECRET', '');` near the top of the script (or set the `WP_DIAG_SECRET` environment variable, which takes priority).
+3. Upload to the WordPress root and visit:
+   ```
+   https://example.com/wp-perf-diag.php?secret=YOUR_SECRET
+   ```
+4. Delete the file immediately afterwards.
+
+The file **expires one hour after upload** (`WP_PERF_DIAG_WEB_TTL`) and refuses to run after that, so a forgotten copy can't be used later. Expiry is based on the file's modification time: if your SFTP client preserves the original local timestamp, run `touch wp-perf-diag.php` on the server after uploading.
+
+In web mode the report is **not** saved to disk (the web root is public) — copy it from the browser.
 
 ### Multisite
 

@@ -13,7 +13,21 @@
 
 // ── Bootstrap ────────────────────────────────────────────────
 define('WP_PERF_DIAG_START', microtime(true));
-define('WP_PERF_DIAG_VERSION', '1.1.4');
+define('WP_PERF_DIAG_VERSION', '1.1.5');
+
+// ── Web-mode secret ──────────────────────────────────────────
+// Only needed when running the script through a browser (not WP-CLI).
+// Before uploading, replace the empty string with a long random value
+// (16+ characters), e.g. the output of: openssl rand -hex 16
+// Then visit: https://example.com/wp-perf-diag.php?secret=YOUR_VALUE
+// Leaving it empty keeps web mode switched off, which is the safe default.
+// A WP_DIAG_SECRET environment variable, if set, takes priority over this.
+define('WP_PERF_DIAG_SECRET', '');
+
+// How long (in seconds) the uploaded file stays usable in web mode, counted
+// from when it was uploaded. After this it refuses to run, so a copy that was
+// forgotten on a site can't be used later. WP-CLI runs are not affected.
+define('WP_PERF_DIAG_WEB_TTL', 3600);
 
 // WP_CLI may not be defined yet when using `wp eval-file`; check SAPI first
 $is_cli = (php_sapi_name() === 'cli');
@@ -23,14 +37,32 @@ if (!$is_cli && defined('WP_CLI') && WP_CLI) {
 }
 
 if (!$is_cli) {
-    // Basic security: only allow if accessed with a secret param
-    // Set ?secret=YOUR_SECRET in the URL, or remove this block if
-    // you trust your network.
-    // hash_equals() compares in constant time so the secret can't be guessed
-    // character-by-character from response timings. The 403 message deliberately
-    // does NOT reveal the expected secret.
-    $expected_secret = getenv('WP_DIAG_SECRET') ?: 'pressable-diag';
-    $given_secret    = (isset($_GET['secret']) && is_string($_GET['secret'])) ? $_GET['secret'] : '';
+    // Web-mode security. Three checks, all of which must pass:
+    //   1. The file was uploaded recently (within WP_PERF_DIAG_WEB_TTL).
+    //   2. A strong secret has been configured — there is NO built-in default,
+    //      because a default that's published in the README protects nothing.
+    //   3. The ?secret= value in the URL matches it.
+    // None of the refusal messages reveal the expected secret.
+
+    // 1. Expiry: filemtime() is the time the file was last written (i.e. uploaded).
+    //    If it can't be read we refuse rather than guess (fail closed).
+    $uploaded_at = @filemtime(__FILE__);
+    if ($uploaded_at === false || (time() - $uploaded_at) > WP_PERF_DIAG_WEB_TTL) {
+        http_response_code(403);
+        die('Forbidden: this diagnostic file has expired. Delete it from the server and upload a fresh copy if you need to run it again.');
+    }
+
+    // 2. A secret must be configured: environment variable first, then the constant above.
+    $expected_secret = (string) (getenv('WP_DIAG_SECRET') ?: WP_PERF_DIAG_SECRET);
+    $weak_secrets    = ['pressable-diag']; // old published default — never accept it
+    if (strlen($expected_secret) < 16 || in_array($expected_secret, $weak_secrets, true)) {
+        http_response_code(403);
+        die('Forbidden: web mode is disabled until a secret of at least 16 characters is set in WP_PERF_DIAG_SECRET at the top of this file.');
+    }
+
+    // 3. Compare with hash_equals(), which takes the same time whatever the input,
+    //    so the secret can't be guessed character by character from response timings.
+    $given_secret = (isset($_GET['secret']) && is_string($_GET['secret'])) ? $_GET['secret'] : '';
     if (!hash_equals($expected_secret, $given_secret)) {
         http_response_code(403);
         die('Forbidden.');
@@ -1431,8 +1463,24 @@ if (file_exists(WP_CONTENT_DIR . '/object-cache.php')) {
     elseif (stripos($cache_drop_in, 'batcache') !== false) $cache_type = 'Batcache (object-cache.php)';
     else $cache_type = 'Custom drop-in';
 }
-row('Detected cache backend', $cache_type);
-note('Memcached is expected on this platform. A different drop-in usually comes from a caching plugin replacing it.');
+// WP Cloud provides its own Memcached object-cache.php drop-in and does not
+// support replacing it. A Redis drop-in (e.g. from Redis Object Cache) is
+// therefore not compatible; an unrecognised drop-in needs checking.
+$cache_type_status = match ($cache_type) {
+    'Memcached'      => 'OK',
+    'Redis'          => 'BAD',
+    'Custom drop-in' => 'WARN',
+    default          => '',   // 'None' is already flagged by the row above
+};
+row('Detected cache backend', $cache_type, $cache_type_status);
+note('Memcached is expected on this platform. WP Cloud doesn\'t support replacing its object-cache.php drop-in, so anything else usually means a plugin has overwritten it.');
+if ($cache_type === 'Redis') {
+    act('Redis isn\'t compatible here — deactivate the plugin that installed it and check with WP Cloud how to restore the platform\'s object-cache.php');
+    add_issue('high', 'object-cache.php is a Redis drop-in — replaces the platform\'s Memcached object cache, which isn\'t supported on WP Cloud',
+        'Deactivate the Redis plugin and check with WP Cloud how to restore the platform drop-in');
+} elseif ($cache_type === 'Custom drop-in') {
+    act('Unrecognised object-cache.php — check which plugin installed it; the platform\'s Memcached drop-in should not be replaced');
+}
 
 // Batcache check
 $batcache_active = file_exists(WP_CONTENT_DIR . '/advanced-cache.php');
@@ -1635,7 +1683,8 @@ if (file_exists($atomic_platform_file)) {
 // Types:
 //   cache-incompatible  — pure caching plugins; conflict with platform's native Batcache layer
 //   cache-optimiser     — broader optimisation suites that may include caching; worth checking for interference
-//   object-cache        — object cache backends (Redis/Memcached); fine on this platform
+//   object-cache-incompatible — object cache plugins that replace the platform's
+//                         object-cache.php drop-in (Redis/Memcached); not supported on WP Cloud
 //   debug               — diagnostic plugins that should be inactive in production
 //   monitoring          — APM/monitoring agents
 //   ssl-unnecessary     — SSL plugins; SSL is handled by the platform
@@ -1654,9 +1703,9 @@ $perf_plugins = [
     'litespeed-cache/litespeed-cache.php'         => ['LiteSpeed Cache',   'cache-incompatible'],
     // Optimisation suites — include caching but offer broader features; check for interference
     'wp-rocket/wp-rocket.php'                     => ['WP Rocket',         'cache-optimiser'],
-    // Object cache backends — fine on this platform
-    'redis-cache/redis-cache.php'                 => ['Redis Object Cache', 'object-cache'],
-    'memcached-redux/memcached.php'               => ['Memcached Redux',   'object-cache'],
+    // Object cache backends — replace the platform's own drop-in; not compatible
+    'redis-cache/redis-cache.php'                 => ['Redis Object Cache', 'object-cache-incompatible'],
+    'memcached-redux/memcached.php'               => ['Memcached Redux',   'object-cache-incompatible'],
     // SSL — handled by platform
     'really-simple-ssl/rlrsssl-really-simple-ssl.php' => ['Really Simple SSL', 'ssl-unnecessary'],
     // Debug — should not be active in production
@@ -1747,7 +1796,6 @@ if ($found_perf_plugins) {
     note('Plugins known to conflict with the platform or to add noticeable load. Listed so you know what to look at first — not all need action.');
     // Why each plugin type is listed (for the types that are context, not a problem)
     $type_reason = [
-        'object-cache' => 'object cache backend — check it matches the platform cache (section 3)',
         'builder'      => 'page builder — heavier pages and more revisions; see sections 5b and 10',
         'ecommerce'    => 'WooCommerce — see section 11',
         'forms'        => 'form plugin — stored entries can grow the database',
@@ -1763,6 +1811,10 @@ if ($found_perf_plugins) {
             case 'cache-incompatible':
                 row('  ' . $name, 'caching plugin — incompatible with platform caching', 'BAD');
                 act('Deactivate and remove — Batcache and the edge cache already handle page caching');
+                break;
+            case 'object-cache-incompatible':
+                row('  ' . $name, 'object cache plugin — replaces the platform\'s object-cache.php, not supported on WP Cloud', 'BAD');
+                act('Deactivate and remove — the platform already provides a Memcached object cache (see section 3)');
                 break;
             case 'cache-optimiser':
                 row('  ' . $name, 'optimisation suite — may include page caching', 'WARN');
