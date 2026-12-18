@@ -20,7 +20,7 @@
 
 // ── Bootstrap ────────────────────────────────────────────────
 define('WP_PERF_DIAG_START', microtime(true));
-define('WP_PERF_DIAG_VERSION', '1.1.6');
+define('WP_PERF_DIAG_VERSION', '1.1.7');
 
 // ── Web-mode secret ──────────────────────────────────────────
 // Only needed when running the script through a browser (not WP-CLI).
@@ -78,7 +78,7 @@ if (!$is_cli) {
 
 // ── Run options ──────────────────────────────────────────────
 // Options are passed as plain words after the filename under WP-CLI, e.g.
-//   wp eval-file wp-perf-diag.php quick json
+//   wp eval-file "$DIAG_DIR/wp-perf-diag.php" quick json
 // (WP-CLI rejects unknown --flags for eval-file, so plain words are used.)
 // In web mode, pass them as query-string flags, e.g. ?secret=...&quick=1
 //   quick — skip slow checks (large table scans, wordpress.org lookups, extra URLs)
@@ -770,7 +770,7 @@ if (is_multisite()) {
         get_current_blog_id(), home_url(), is_main_site() ? 'main site' : 'subsite'), 'INFO');
     warn('MULTISITE: most checks below cover this one site only. Network-wide autoload sizes are in section 2.');
     note($is_cli
-        ? 'To check a specific subsite: wp --url=sub.example.com eval-file wp-perf-diag.php'
+        ? 'To check a specific subsite: wp --url=sub.example.com eval-file "$DIAG_DIR/wp-perf-diag.php"'
         : 'To check a specific subsite, upload and run the script via that subsite\'s URL.');
 } else {
     row('WP Multisite', 'No');
@@ -1083,7 +1083,7 @@ if (is_multisite()) {
         note('Each site has its own Memcached 1 MB limit for autoloaded options. Sizes are raw data — the cached copy is slightly larger.');
         if ($ms_autoload_bad || $ms_autoload_warn) {
             note($is_cli
-                ? 'For a full breakdown of a heavy subsite: wp --url=<subsite> eval-file wp-perf-diag.php'
+                ? 'For a full breakdown of a heavy subsite: wp --url=<subsite> eval-file "$DIAG_DIR/wp-perf-diag.php"'
                 : 'For a full breakdown of a heavy subsite, run the script via that subsite\'s URL.');
         }
     }
@@ -1396,10 +1396,10 @@ if ($autoload_kb > 200)
         'Remove options left by removed plugins; set large non-essential options to not autoload (wp option set-autoload <name> off)');
 if ($ms_autoload_bad)
     add_issue('high', count($ms_autoload_bad) . ' other network site(s) over 800 KB autoloaded: ' . implode(', ', array_slice($ms_autoload_bad, 0, 5)),
-        'Run against each with wp --url=<subsite> eval-file wp-perf-diag.php for its breakdown');
+        'Run against each with wp --url=<subsite> eval-file "$DIAG_DIR/wp-perf-diag.php" for its breakdown');
 if ($ms_autoload_warn)
     add_issue('medium', count($ms_autoload_warn) . ' other network site(s) over 200 KB autoloaded: ' . implode(', ', array_slice($ms_autoload_warn, 0, 5)),
-        'Run against each with wp --url=<subsite> eval-file wp-perf-diag.php for its breakdown');
+        'Run against each with wp --url=<subsite> eval-file "$DIAG_DIR/wp-perf-diag.php" for its breakdown');
 if ($huge_autoloads)
     add_issue('medium', count($huge_autoloads) . ' autoloaded option(s) over 100 KB: '
         . implode(', ', array_map(fn($r) => $r->option_name, array_slice($huge_autoloads, 0, 5))),

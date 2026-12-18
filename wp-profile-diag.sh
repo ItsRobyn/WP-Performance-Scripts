@@ -7,13 +7,20 @@
 # WordPress site.
 #
 # Usage (run from the site's htdocs/public_html directory):
-#   bash wp-profile-diag.sh
+#   bash /path/to/wp-profile-diag.sh
 #
-# Or download and run in one step:
-#   wget -q -O wp-profile-diag.sh "https://raw.githubusercontent.com/ItsRobyn/WP-Performance-Scripts/main/wp-profile-diag.sh?$(date +%s)" && bash wp-profile-diag.sh
+# Or download into a private /tmp directory and run in one step
+# (still run this from the site's htdocs/public_html directory):
+#   PROFILE_DIR=$(mktemp -d /tmp/wp-profile-diag-script.XXXXXX) && wget -nv -O "$PROFILE_DIR/wp-profile-diag.sh" "https://raw.githubusercontent.com/ItsRobyn/WP-Performance-Scripts/main/wp-profile-diag.sh?$(date +%s)" && bash "$PROFILE_DIR/wp-profile-diag.sh"
+#
+# To rerun the downloaded copy later in the same shell session:
+#   bash "$PROFILE_DIR/wp-profile-diag.sh"
 #
 # Requirements: php, wp (WP-CLI), internet access
 # Safe: installs only to ~/.config — no system-wide changes.
+# The report is written outside the webroot, to a private directory:
+#   /tmp/wp-profile-diag-output.XXXXXX/  (directory mode 700, report mode 600)
+# It is never written to the current (web-accessible) directory.
 # =============================================================
 
 set -euo pipefail
@@ -54,16 +61,57 @@ SITE_URL="$(wp --no-color option get siteurl 2>/dev/null)" || SITE_URL=""
 SITE_URL="$(echo "$SITE_URL" | head -1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 [[ -z "$SITE_URL" || "$SITE_URL" != http* ]] && SITE_URL="unknown"
 SITE_HOST="$(echo "$SITE_URL" | sed -E 's|https?://||' | cut -d/ -f1 | sed 's/:.*//')"
-REPORT_FILENAME="wp-profile-diag-$(date -u '+%Y-%m-%d-%H%M%S')-${SITE_HOST}.txt"
-REPORT_TMPFILE="$(mktemp)"
+
+# Reports contain site details (plugin names, hook and callback timings), so they are
+# written to a private, freshly created directory under the absolute /tmp path —
+# never the current directory (usually the public webroot), $PWD/tmp or $TMPDIR.
+# mktemp -d creates the directory exclusively with mode 700, so no other user can
+# pre-plant files or symlinks inside it. Every temporary file the script uses also
+# lives in this directory. There is no fallback location.
+REPORT_BASE_DIR="/tmp"
+report_setup_failed() {
+    printf "\033[0;31m  ✗ Could not create a private report location in %s: %s\033[0m\n" "$REPORT_BASE_DIR" "$1" >&2
+    printf "\033[3;38;2;136;146;160m  ↳ Aborting before the profile. Reports are never written to the current directory.\033[0m\n" >&2
+    exit 1
+}
+REPORT_DIR="$(mktemp -d "${REPORT_BASE_DIR}/wp-profile-diag-output.XXXXXX" 2>/dev/null)" || REPORT_DIR=""
+[[ "$REPORT_DIR" == "${REPORT_BASE_DIR}/wp-profile-diag-output."* && -d "$REPORT_DIR" && ! -L "$REPORT_DIR" ]] \
+    || report_setup_failed "mktemp -d failed"
+# SITE_HOST comes from the database (siteurl), so restrict it to hostname characters
+# before using it in a filename: anything else (/, .., spaces, control chars) becomes '_'.
+REPORT_HOST="$(printf '%s' "$SITE_HOST" | tr -c 'A-Za-z0-9.-' '_' | cut -c1-100)"
+[[ -z "$REPORT_HOST" || "$REPORT_HOST" =~ ^\.+$ ]] && REPORT_HOST="unknown"
+REPORT_FILENAME="${REPORT_DIR}/wp-profile-diag-$(date -u '+%Y-%m-%d-%H%M%S')-${REPORT_HOST}.txt"
+REPORT_TMPFILE="${REPORT_DIR}/.raw-output"
+# WP-CLI error output from wp_profile() — kept in the private directory rather than a
+# fixed, shared path such as /tmp/wp_profile_err.
+WP_PROFILE_ERR="${REPORT_DIR}/.wp-profile-err"
+# Create the files empty with mode 600 (umask 077) before any content is written.
+if ! ( umask 077 && : > "$REPORT_FILENAME" && : > "$REPORT_TMPFILE" && : > "$WP_PROFILE_ERR" ) 2>/dev/null; then
+    rm -rf -- "$REPORT_DIR"
+    report_setup_failed "could not create report files in $REPORT_DIR"
+fi
+# private_tmp: create a temporary file (mode 600) inside the private directory.
+private_tmp() { mktemp "${REPORT_DIR}/.tmp.XXXXXX"; }
 # Duplicate original stdout to fd 3 (terminal), then redirect stdout to tmpfile.
 # All output goes to the file; we tee to the terminal by writing to fd 3 via a
 # background tail. Simpler and more portable than process substitution (>(tee ...))
 # which requires /dev/fd support not present on all Linux hosts.
 exec 3>&1 1>"$REPORT_TMPFILE" 2>&1
-# Stream the file to the terminal in real time via tail -f on fd 3
-tail -f "$REPORT_TMPFILE" >&3 &
+# Stream the file to the terminal in real time via tail -f on fd 3.
+# -n +1: start from the first line; plain -f shows only the last 10 lines present
+# when tail starts, which can drop the header banner from the terminal.
+tail -n +1 -f "$REPORT_TMPFILE" >&3 &
 TAIL_PID=$!
+# Stop tail on every exit path (including die() and set -e failures), not only after
+# the summary — otherwise it is left running and keeps the terminal/pipe open.
+# The 1s pause lets tail print the final lines before it is stopped.
+stop_tail() {
+    [[ -n "${TAIL_PID:-}" ]] || return 0
+    sleep 1; kill "$TAIL_PID" 2>/dev/null || true; wait "$TAIL_PID" 2>/dev/null || true
+    TAIL_PID=""
+}
+trap stop_tail EXIT
 # format_as_table() reads CSV from stdin and renders a bordered ASCII table.
 # Uses --format=csv (reliable regardless of WP-CLI version or TTY context)
 # rather than --format=table, which many profile-command versions ignore in
@@ -169,12 +217,12 @@ format_as_table() {
 wp_profile() {
     local tmpout tmpfmt _maxcol=0
     if [[ "${1:-}" =~ ^[0-9]+$ ]]; then _maxcol="$1"; shift; fi
-    tmpout=$(mktemp)
-    tmpfmt=$(mktemp)
+    tmpout=$(private_tmp)
+    tmpfmt=$(private_tmp)
 
     # Tier 1: CSV path — guard with [[ -s ]] because some profile-command versions
     # exit 0 with empty output when a field-name mismatch is detected.
-    if wp --no-color "$@" --format=csv > "$tmpout" 2>/tmp/wp_profile_err \
+    if wp --no-color "$@" --format=csv > "$tmpout" 2>"$WP_PROFILE_ERR" \
             && [[ -s "$tmpout" ]]; then
         format_as_table "$_maxcol" < "$tmpout" > "$tmpfmt"
         if [[ -s "$tmpfmt" ]]; then
@@ -193,8 +241,8 @@ wp_profile() {
     # Trailing 's' is stripped from time values (e.g. 0.0001s → 0.0001) so that
     # format_as_table can accumulate and display a correct Total row.
     local _tbl _csv
-    _tbl=$(mktemp)
-    _csv=$(mktemp)
+    _tbl=$(private_tmp)
+    _csv=$(private_tmp)
     wp --no-color "$@" --format=table > "$_tbl" 2>/dev/null || true
     if [[ -s "$_tbl" ]]; then
         awk 'BEGIN { FS = "\t" }
@@ -232,7 +280,7 @@ wp_profile() {
     rm -f "$_tbl" "$_csv"
 
     local err
-    err=$(cat /tmp/wp_profile_err 2>/dev/null)
+    err=$(cat "$WP_PROFILE_ERR" 2>/dev/null)
     [[ -n "$err" ]] && warn "wp profile error: $err"
     rm -f "$tmpout" "$tmpfmt"
     return 1
@@ -244,7 +292,7 @@ echo -e "  │${SEC}                  wp-profile-diag.sh                      ${
 echo -e "  │${SEC}                       By Robyn                           ${PRI}│"
 echo -e "  └──────────────────────────────────────────────────────────┘${RST}"
 echo ""
-printf "  ${BLD}%-20s${RST} %s\n" "Version" "1.0.2"
+printf "  ${BLD}%-20s${RST} %s\n" "Version" "1.0.3"
 printf "  ${BLD}%-20s${RST} %s\n" "Generated" "$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 printf "  ${BLD}%-20s${RST} %s\n" "Site" "$SITE_URL"
 
@@ -658,18 +706,21 @@ echo "    • Per-hook breakdown of slow callbacks for init, plugins_loaded, wp_
 echo "    • 'wp_head' and 'wp_footer' are expected to be busy; look for surprises"
 echo "    • 'pre_get_posts' callbacks that run slow queries are a common culprit"
 # ── Save report ───────────────────────────────────────────────
-sleep 1; kill "$TAIL_PID" 2>/dev/null || true; wait "$TAIL_PID" 2>/dev/null || true
+stop_tail
 # Restore both stdout and stderr to the terminal so python errors are visible
 exec 1>&3 2>&3 3>&-
 
 # Use PHP for report processing — guaranteed available on any WordPress server,
 # unlike python3. Mirrors the approach used in wp-perf-diag.php.
-_PHP=$(mktemp)
-cat > "$_PHP" <<'PHPEOF'
+_PHP="${REPORT_DIR}/.convert.php"
+( umask 077 && cat > "$_PHP" ) <<'PHPEOF'
 <?php
+// Exit non-zero on any read/write problem so the Bash handler below keeps the raw output.
 $content = file_get_contents($argv[1]);
+if ($content === false) { fwrite(STDERR, "read failed: {$argv[1]}\n"); exit(1); }
 // Strip all ANSI/VT100 CSI escape sequences (colour, cursor movement, erase, etc.)
 $content = preg_replace('/\033\[[0-9;?]*[A-Za-z]/', '', $content);
+if ($content === null) { fwrite(STDERR, "ANSI strip failed\n"); exit(1); }
 // Replace box-drawing and symbol characters with ASCII equivalents
 $content = strtr($content, [
     '┌' => '+', '─' => '-', '┐' => '+',
@@ -686,14 +737,23 @@ $content = strtr($content, [
     '▶' => '>',
     '≥' => '>=',
 ]);
-file_put_contents($argv[2], $content);
+$expected = strlen($content);
+$written  = file_put_contents($argv[2], $content);
+if ($written === false || $written !== $expected) {
+    fwrite(STDERR, "write failed or incomplete: " . var_export($written, true) . " of $expected bytes\n");
+    exit(1);
+}
 PHPEOF
 
-if php "$_PHP" "$REPORT_TMPFILE" "$REPORT_FILENAME"; then
-    rm -f "$REPORT_TMPFILE" "$_PHP"
+# $REPORT_FILENAME already exists (mode 600, inside the private 700 directory);
+# file_put_contents truncates and writes it in place, keeping those permissions.
+if php "$_PHP" "$REPORT_TMPFILE" "$REPORT_FILENAME" && [[ -s "$REPORT_FILENAME" ]]; then
+    rm -f "$REPORT_TMPFILE" "$_PHP" "$WP_PROFILE_ERR"
     echo ""
-    printf "\033[3;38;2;136;146;160m  Report saved: %s\033[0m\n" "$REPORT_FILENAME"
+    printf "\033[3;38;2;136;146;160m  Report saved (readable by you only): %s\033[0m\n" "$REPORT_FILENAME"
 else
-    printf "\033[33m  Could not write report to: %s\033[0m\n" "$REPORT_FILENAME"
-    rm -f "$REPORT_TMPFILE" "$_PHP"
+    rm -f "$_PHP"
+    printf "\033[0;31m  ✗ Could not write report to: %s\033[0m\n" "$REPORT_FILENAME" >&2
+    printf "\033[3;38;2;136;146;160m  ↳ Unformatted output kept (mode 600): %s\033[0m\n" "$REPORT_TMPFILE" >&2
+    exit 1
 fi

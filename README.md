@@ -203,15 +203,46 @@ Installs the `wp-cli/profile-command` package if needed, then runs a full timing
 
 ### Usage
 
-```bash
-# From inside the site's htdocs / public_html directory:
-bash wp-profile-diag.sh
+Run from inside the site's `htdocs` / `public_html` directory. The script itself is downloaded into a private `/tmp` directory, not the web root.
 
-# Or download and run in one step:
-wget -q -O wp-profile-diag.sh "https://raw.githubusercontent.com/ItsRobyn/WP-Performance-Scripts/main/wp-profile-diag.sh?$(date +%s)" && bash wp-profile-diag.sh
+Download and run in one step:
+```bash
+PROFILE_DIR=$(mktemp -d /tmp/wp-profile-diag-script.XXXXXX) && wget -nv -O "$PROFILE_DIR/wp-profile-diag.sh" "https://raw.githubusercontent.com/ItsRobyn/WP-Performance-Scripts/main/wp-profile-diag.sh?$(date +%s)" && bash "$PROFILE_DIR/wp-profile-diag.sh"
 ```
 
-Composer and the profile command are installed to `~/.config` — no system-wide changes. A plain-text report is saved to the current directory.
+To run it again in the same SSH session:
+```bash
+bash "$PROFILE_DIR/wp-profile-diag.sh"
+```
+
+`mktemp` replaces `XXXXXX` with random characters, so don't change it yourself. `PROFILE_DIR` only lasts for the current shell session; in a new session, download a fresh copy.
+
+Composer and the profile command are installed to `~/.config` — no system-wide changes.
+
+#### Where the report is saved
+
+The report is saved to a **new private directory for each run**: `/tmp/wp-profile-diag-output.<random>/` (directory mode 700, report mode 600, readable by you only). It is never written to the current directory, and the script's temporary files live in the same private directory. The full path is printed on the last line:
+
+```text
+Report saved (readable by you only): /tmp/wp-profile-diag-output.Ab12Cd/wp-profile-diag-2026-12-18-101500-example.com.txt
+```
+
+- If the private directory can't be created, the script stops before profiling (exit status `1`) and writes nothing.
+- If the final report can't be written, the unformatted output is kept as `.raw-output` (mode 600) in the same directory, its path is printed, and the script exits with `1`. View it with `less -R`.
+
+> Reports contain site details such as plugin names and hook timings. Delete them when you're done. `/tmp` is not an archive: files there can be removed by the platform at any time.
+
+**Cleanup:** list first, then remove each directory by name (don't use wildcards with `rm`):
+```bash
+ls -ld /tmp/wp-profile-diag-script.* /tmp/wp-profile-diag-output.* 2>/dev/null
+rm -rf -- "${PROFILE_DIR:?}"
+rm -rf -- /tmp/wp-profile-diag-output.Ab12Cd
+```
+
+**Older versions (1.0.2 and earlier)** saved reports, and were usually downloaded, into the web root, where they could be downloaded publicly. From the site root, check for leftovers and delete each by name:
+```bash
+ls -l wp-profile-diag.sh wp-profile-diag-*.txt 2>/dev/null
+```
 
 ### What it checks
 
