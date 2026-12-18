@@ -22,8 +22,43 @@ Use **all three together** for a complete picture — server internals, external
 ### Usage
 
 **Recommended: WP-CLI** (no credentials needed, most data)
+
+Run from the WordPress root (the directory containing `wp-config.php`, usually `htdocs`). The script itself is downloaded into a private `/tmp` directory, not the web root.
+
+Download and run in one step:
 ```bash
-wp eval-file wp-perf-diag.php
+DIAG_DIR=$(mktemp -d /tmp/wp-perf-diag-script.XXXXXX) && wget -nv -O "$DIAG_DIR/wp-perf-diag.php" "https://raw.githubusercontent.com/ItsRobyn/WP-Performance-Scripts/main/wp-perf-diag.php?$(date +%s)" && wp eval-file "$DIAG_DIR/wp-perf-diag.php"
+```
+
+To run it again in the same SSH session (add options such as `quick` or `json` at the end):
+```bash
+wp eval-file "$DIAG_DIR/wp-perf-diag.php"
+```
+
+`mktemp` replaces `XXXXXX` with random characters, so don't change it yourself. `DIAG_DIR` only lasts for the current shell session; in a new session, download a fresh copy.
+
+#### Where the report is saved
+
+Under WP-CLI the report is saved to a **new private directory for each run**: `/tmp/wp-perf-diag-output.<random>/` (directory mode 700, report mode 600, readable by you only). It is never written to the current directory. The full path is printed on the last line:
+
+```text
+Report saved (readable by you only): /tmp/wp-perf-diag-output.3f9a1c7e2b40/wp-perf-diag-2026-12-18-101500-example.com.txt
+```
+
+If the private directory can't be created, the report is **not** saved anywhere else; copy it from the terminal output instead.
+
+> Reports contain the database name, plugin versions and other site details. Treat them as customer data and delete them when you're done. `/tmp` is not an archive: files there can be removed by the platform at any time.
+
+**Cleanup:** list first, then remove each directory by name (don't use wildcards with `rm`):
+```bash
+ls -ld /tmp/wp-perf-diag-script.* /tmp/wp-perf-diag-output.* 2>/dev/null
+rm -rf -- "${DIAG_DIR:?}"
+rm -rf -- /tmp/wp-perf-diag-output.3f9a1c7e2b40
+```
+
+**Older versions (1.1.5 and earlier)** saved reports, and were usually downloaded, into the web root, where they could be downloaded publicly. From the WordPress root, check for leftovers and delete each by name:
+```bash
+ls -l wp-perf-diag.php wp-perf-diag-*.txt wp-perf-diag-*.json 2>/dev/null
 ```
 
 **Via temporary web access**
@@ -48,7 +83,7 @@ In web mode the report is **not** saved to disk (the web root is public) — cop
 
 On a multisite network most checks cover **one site** — the main site by default. To check a subsite:
 ```bash
-wp --url=sub.example.com eval-file wp-perf-diag.php
+wp --url=sub.example.com eval-file "$DIAG_DIR/wp-perf-diag.php"
 ```
 The database section also lists the autoloaded options size of every site in the network, so heavy subsites can be spotted from a single run.
 
@@ -60,11 +95,11 @@ Add plain words after the filename under WP-CLI (WP-CLI rejects unknown `--flags
 |---|---|
 | `quick` | Skips slow checks: large table scans, wordpress.org plugin lookups, extra page-type URLs, disk scans |
 | `full` | Runs full-table scans even on tables over ~1,000,000 rows (skipped by default on very large sites) |
-| `json` | Outputs machine-readable JSON instead of the text report (saved as `.json`) — useful for before/after comparisons |
+| `json` | Outputs machine-readable JSON instead of the text report (saved as `.json` in the private report directory) — useful for before/after comparisons |
 
 ```bash
-wp eval-file wp-perf-diag.php quick
-wp eval-file wp-perf-diag.php json
+wp eval-file "$DIAG_DIR/wp-perf-diag.php" quick
+wp eval-file "$DIAG_DIR/wp-perf-diag.php" json
 ```
 
 ### What it checks

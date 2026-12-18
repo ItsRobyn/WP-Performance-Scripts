@@ -3,8 +3,15 @@
  * WP Performance Diagnostics
  * ============================================================
  * Drop-in, read-only WordPress performance diagnostic script.
- * Run via WP-CLI: wp eval-file wp-perf-diag.php
+ * Run via WP-CLI, from the WordPress root. Download the script into a
+ * private /tmp directory (not the web root) and run it from there:
+ *   DIAG_DIR=$(mktemp -d /tmp/wp-perf-diag-script.XXXXXX) && wget -nv -O "$DIAG_DIR/wp-perf-diag.php" "https://raw.githubusercontent.com/ItsRobyn/WP-Performance-Scripts/main/wp-perf-diag.php?$(date +%s)"
+ *   wp eval-file "$DIAG_DIR/wp-perf-diag.php"
  * Or as a temporary web-accessible file (remove after use).
+ *
+ * Reports (WP-CLI only) are saved to a new private directory each run:
+ *   /tmp/wp-perf-diag-output.XXXXXXXXXXXX/  (directory mode 700, report mode 600)
+ * They are never written to the current (web-accessible) directory.
  *
  * SAFE: Makes zero changes to the site. No plugin/theme
  * deactivations, no option writes, no DB mutations.
@@ -13,7 +20,7 @@
 
 // ── Bootstrap ────────────────────────────────────────────────
 define('WP_PERF_DIAG_START', microtime(true));
-define('WP_PERF_DIAG_VERSION', '1.1.5');
+define('WP_PERF_DIAG_VERSION', '1.1.6');
 
 // ── Web-mode secret ──────────────────────────────────────────
 // Only needed when running the script through a browser (not WP-CLI).
@@ -3706,13 +3713,80 @@ if ($opt_json) {
         '✎' => '*',
     ]);
 }
-$report_filename = 'wp-perf-diag-' . date('Y-m-d-His') . '-' . parse_url(get_site_url(), PHP_URL_HOST) . ($opt_json ? '.json' : '.txt');
-$report_path = getcwd() . '/' . $report_filename;
-if (file_put_contents($report_path, $plain_output) !== false) {
-    // In JSON mode this goes to STDERR so piping the JSON (e.g. into jq) still works
-    $msg = $save_style . "  Report saved: $report_filename" . $save_reset . "\n";
-    $opt_json ? fwrite(STDERR, $msg) : print($msg);
-} else {
-    $msg = $save_style . "  Could not write report to: $report_path" . $save_reset . "\n";
-    $opt_json ? fwrite(STDERR, $msg) : print($msg);
+// Where the report goes: the report contains the database name, plugin versions and
+// other site details, so it is NEVER written to the current directory (under WP-CLI
+// that is usually the public web root). Instead each run creates its own new
+// directory under the absolute /tmp path that only this user can open (mode 700),
+// and the report inside it is readable by this user only (mode 600).
+// There is deliberately no fallback location: if /tmp can't be used, the report
+// simply isn't saved (it has already been shown on screen above).
+
+// The site host comes from the database (siteurl), so keep only characters that are
+// valid in a hostname before using it in a filename. Anything else (/, .., spaces,
+// control characters) becomes '_'.
+$report_host = preg_replace('/[^A-Za-z0-9.-]/', '_', (string) parse_url(get_site_url(), PHP_URL_HOST));
+$report_host = substr((string) $report_host, 0, 100);
+if (trim($report_host, '.') === '') {
+    $report_host = 'unknown';   // empty, or only dots such as '..'
 }
+
+$report_dir   = '';
+$report_path  = '';
+$report_error = '';
+
+// 1. Create the private directory. PHP has no `mktemp -d`, so we pick a random name
+//    and let mkdir() create it. mkdir() fails if the name already exists, so a
+//    directory or symlink someone set up in advance can never be reused.
+//    umask(077) makes sure the new directory really ends up as mode 700.
+for ($attempt = 0; $attempt < 5 && $report_dir === ''; $attempt++) {
+    try {
+        $candidate = '/tmp/wp-perf-diag-output.' . bin2hex(random_bytes(6));
+    } catch (Exception $e) {
+        $report_error = 'no secure random source available (' . $e->getMessage() . ')';
+        break;
+    }
+    $old_umask = umask(077);
+    $made      = @mkdir($candidate, 0700);
+    umask($old_umask);
+    if ($made && is_dir($candidate) && !is_link($candidate)) {
+        $report_dir = $candidate;
+    }
+}
+if ($report_dir === '' && $report_error === '') {
+    $report_error = 'could not create a private directory in /tmp';
+}
+
+// 2. Create the report file and write it. fopen() mode 'x' only ever creates a NEW
+//    file (it fails rather than opening something that already exists), and the
+//    file is set to mode 600 before any content is written.
+if ($report_dir !== '') {
+    $report_path = $report_dir . '/wp-perf-diag-' . date('Y-m-d-His') . '-' . $report_host . ($opt_json ? '.json' : '.txt');
+    $old_umask   = umask(077);
+    $report_fh   = @fopen($report_path, 'x');
+    umask($old_umask);
+    if ($report_fh === false) {
+        $report_error = "could not create $report_path";
+    } else {
+        @chmod($report_path, 0600);
+        $written = fwrite($report_fh, $plain_output);
+        $closed  = fclose($report_fh);
+        // Check that every byte was written, not just that fwrite() didn't fail.
+        if ($written !== strlen($plain_output) || !$closed) {
+            $report_error = 'the report was only partly written (' . var_export($written, true) . ' of ' . strlen($plain_output) . ' bytes)';
+            // Remove the incomplete file and the now-empty directory so nothing
+            // misleading is left behind.
+            @unlink($report_path);
+            @rmdir($report_dir);
+        }
+    }
+}
+
+// 3. Tell the user where the report is (or why it wasn't saved).
+//    In JSON mode these messages go to STDERR so piping the JSON (e.g. into jq) still works.
+if ($report_error === '') {
+    $msg = $save_style . "  Report saved (readable by you only): $report_path" . $save_reset . "\n";
+} else {
+    $msg = $save_style . "  Report NOT saved: $report_error." . $save_reset . "\n"
+         . $save_style . "  It was not written anywhere else. Copy it from the output above if you need it." . $save_reset . "\n";
+}
+$opt_json ? fwrite(STDERR, $msg) : print($msg);
